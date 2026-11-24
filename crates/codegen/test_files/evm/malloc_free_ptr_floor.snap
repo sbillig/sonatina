@@ -152,7 +152,7 @@ join_uses_min_floor:
     ADD
     PUSH1 0x40 (64)  // evm_mstore v1 v2;
     MSTORE
-    SWAP1  // br v0 block1 block4;
+    SWAP1  // br v0 block1 block2;
     ISZERO
     PUSH1 block3
     JUMPI
