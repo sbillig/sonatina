@@ -56,6 +56,9 @@ pub(crate) struct EvmMemoryPlacementPlan {
     /// The free pointer the section entry initializes, above every heap
     /// malloc's minimum base, so no heap malloc needs to clamp it.
     pub(crate) section_entry_free_ptr: Option<u32>,
+    /// Some function accesses the free-pointer slot by a literal address, to
+    /// share the free pointer with `evm_malloc` (`docs/memory.md`, E2).
+    pub(crate) shares_free_ptr: bool,
     pub(crate) funcs: FxHashMap<FuncRef, EvmFuncPlacementPlan>,
 }
 
@@ -177,7 +180,7 @@ pub(crate) fn compute_semantic_memory_placement(
     let final_scratch_reserves =
         final_scratch_reserve_ranges(funcs, &semantic_plan, backend_spill_reserves);
 
-    let (free_ptr_slot_may_be_touched, free_ptr_write_summaries) =
+    let (free_ptr_slot_may_be_touched, shares_free_ptr, free_ptr_write_summaries) =
         compute_program_free_ptr_slot_facts(module, schedule, backend);
     let transient_malloc_call_barriers = malloc_plan::compute_transient_malloc_call_barriers(
         module,
@@ -515,6 +518,7 @@ pub(crate) fn compute_semantic_memory_placement(
         stable_chain_peak_words: semantic_plan.stable_chain_peak_words,
         has_heap_mallocs,
         section_entry_free_ptr,
+        shares_free_ptr,
         funcs: func_placements,
     }
 }
@@ -1064,7 +1068,7 @@ fn compute_program_free_ptr_slot_facts(
     module: &Module,
     schedule: &CallGraphSchedule,
     backend: &EvmBackend,
-) -> (bool, FxHashMap<FuncRef, bool>) {
+) -> (bool, bool, FxHashMap<FuncRef, bool>) {
     let local_facts: FxHashMap<_, _> = schedule
         .funcs()
         .iter()
@@ -1083,6 +1087,7 @@ fn compute_program_free_ptr_slot_facts(
 
     (
         local_facts.values().any(|facts| facts.touches),
+        local_facts.values().any(|facts| facts.literal),
         compute_free_ptr_write_summaries(schedule, &local_writes),
     )
 }
