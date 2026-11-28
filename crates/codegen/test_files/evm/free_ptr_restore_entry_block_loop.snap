@@ -1,17 +1,18 @@
 ---
 source: crates/codegen/tests/evm.rs
+assertion_line: 2510
 expression: "String::from_utf8(out).unwrap()"
 input_file: test_files/evm/free_ptr_restore_entry_block_loop.sntn
 ---
 evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false opt=1
 
 object: Contract
-  section runtime: 105 bytes
-  total: 105 bytes
+  section runtime: 99 bytes
+  total: 99 bytes
 
 functions:
   mem: global_dyn_base=0xc0 arena_base=0xa0 scratch_peak_words=0 stable_chain_peak_words=1
-  f: ir_blocks=7 ir_insts=22 vcode_ops=57 fixups=5 imm_bytes=10
+  f: ir_blocks=7 ir_insts=22 vcode_ops=65 fixups=6 imm_bytes=13
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=1 abs_words_end=0
   sink: ir_blocks=4 ir_insts=10 vcode_ops=22 fixups=1 imm_bytes=4
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=1 abs_words_end=0
@@ -19,8 +20,8 @@ functions:
     mem: scratch_words=0 stable_words=1 stable_mode=StableAbs(base=0xa0) entry_abs_words=0 abs_words_end=1
 
 evm:
-  case one_iteration: calldata_len=32 success reason=Return gas_used=21424 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=284
-  case two_iterations: calldata_len=32 success reason=Return gas_used=21592 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=452
+  case one_iteration: calldata_len=32 success reason=Return gas_used=21405 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=265
+  case two_iterations: calldata_len=32 success reason=Return gas_used=21550 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=410
 
 
 --------------- DEBUG ---------------
@@ -28,6 +29,14 @@ evm:
 // func inline(never) private %f(v0.i256, v1.i256) -> i256
 f:
   block2:
+    JUMPDEST
+    PUSH1 0x40 (64)
+    MLOAD
+    PUSH1 `pc + (5)`
+    JUMPI
+    PUSH1 0xc0 (192)
+    PUSH1 0x40 (64)
+    MSTORE
     JUMPDEST
     PUSH1 0x40 (64)  // v3.i256 = evm_mload v2;
     MLOAD

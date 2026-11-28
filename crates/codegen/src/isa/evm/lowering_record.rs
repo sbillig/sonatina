@@ -263,6 +263,7 @@ pub(crate) fn record_section_lowering(
         arena_base: prepared.section_plan().arena_base,
         dyn_base: prepared.section_plan().dyn_base,
         entry_free_ptr: lowering.entry_free_ptr,
+        entry_free_ptr_checked: lowering.entry_free_ptr_checked,
         fixed_slot_spills: prepared.funcs().iter().any(|&func| {
             prepared
                 .function_plan(func)

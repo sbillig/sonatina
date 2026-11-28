@@ -52,6 +52,9 @@ pub struct SectionLowering {
     /// The free pointer the section entry stores at `0x40` before anything
     /// else, if it stores one.
     pub entry_free_ptr: Option<u32>,
+    /// The section entry may run again, so it stores `entry_free_ptr` only
+    /// while the slot holds zero.
+    pub entry_free_ptr_checked: bool,
     /// Some function's code spills to the fixed slots, the words at `0` and
     /// `0x20` (`SpillLocation::Memory(0)` and `Memory(32)`).
     pub fixed_slot_spills: bool,
