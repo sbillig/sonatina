@@ -92,16 +92,18 @@ frontend contract.
     the word at `0x40` through the literal address `0x40`, to share the free
     pointer with `evm_malloc` (solcore-rs), but never through a computed
     address. A literal address is an immediate operand, or an `int_to_ptr` or
-    `bitcast` of one, as the verifier reads it. In a section that accesses the
-    slot by a literal address, the section entry stores the start of the heap
-    there before any of the module's code runs, and when the entry runs again
-    within an invocation it leaves the slot as it is. The start of the heap
-    lies above all memory the backend places statically; it depends on the
-    section's code and is not a constant the frontend can predict. Every value
-    the module stores there is a memory address at or above the one the slot
-    holds, and a store below it is undefined behavior (U1). So a store derives
-    from a load of the slot made since the last `evm_malloc` or call, and the
-    slot holds nothing else while an `evm_malloc` or call runs. The bytes from
+    `bitcast` of one, as the verifier reads it. In a section with an access at
+    a literal address that overlaps the slot's word, `[0x40, 0x60)`, the
+    section entry stores the start of the heap in the slot before any of the
+    module's code runs, and when the entry runs again within an invocation it
+    leaves the slot as it is. The start of the heap lies above all memory the
+    backend places statically; it depends on the section's code and is not a
+    constant the frontend can predict. Every value the module stores there is
+    a memory address at or above the one the slot holds, and a store below it
+    is undefined behavior (U1). So a value stored
+    there derives from a load of the slot made since the last `evm_malloc` or
+    call, or from the pointer the last `evm_malloc` returned, and the slot
+    holds nothing else while an `evm_malloc` or call runs. The bytes from
     the free pointer's old value up to a value the module stores are the
     module's, as if allocated; bytes at or above the current free pointer may
     be used as scratch until the next `evm_malloc` or call, so a buffer
@@ -113,8 +115,8 @@ frontend contract.
     the frontier it reads. A function has a dynamic frame when it lies on a
     cycle of the section's call graph (it is recursive, directly or through
     other functions) and keeps something in memory across a call: an alloca
-    or object, or a value the backend spills. In a section that accesses the
-    slot by a literal address, entering such a function allocates its frame
+    or object, or a value the backend spills. In a section whose entry
+    stores the slot, entering such a function allocates its frame
     at the free pointer, and the slot then holds the frame's end. When the
     function returns and the slot still holds that end, so nothing was
     allocated since the entry, the slot goes back to the frame's start: a
