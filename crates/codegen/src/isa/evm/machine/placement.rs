@@ -506,7 +506,9 @@ pub(crate) fn compute_semantic_memory_placement(
             let malloc_placements = malloc_placements.get(&func).cloned().unwrap_or_default();
             // Where the module shares the free pointer, it never drops below
             // what the section entry starts it at, which is at or above every
-            // heap malloc's minimum base.
+            // heap malloc's minimum base. This holds for include roots too,
+            // whose callers are unknown: execution starts at the section
+            // entry, so they run only after its store.
             let shared_floor = section_entry_free_ptr.filter(|_| shares_free_ptr);
             let free_ptr_floor_before_malloc = free_ptr_floor_before_malloc
                 .get(&func)
