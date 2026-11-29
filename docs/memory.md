@@ -110,33 +110,35 @@ frontend contract.
     `evm_malloc` or call runs. The bytes from the free pointer's old value up
     to a value the module stores are the module's, as if allocated; bytes at
     or above the current free pointer may be used as scratch until the next
-    `evm_malloc`. During a call the backend writes nothing at or above the
-    free pointer unless a function the call reaches has a dynamic frame, which
-    its entry places there, or runs `evm_malloc`, whose heap allocation starts
-    there and which that function may write; the rest of the backend's memory
-    (the static arena, spills, the copies it saves around calls) lies below
-    the start of the heap. So a module that writes a buffer above the free
-    pointer, calls functions, and only then stores the free pointer past the
-    buffer (solcore-rs `abi_encode`) is undefined when a function reached in
-    between has a dynamic frame or allocates. The backend treats a literal
-    store to `0x40` as moving the free pointer (it ends heap-base exactness
-    and local malloc promotion), and a literal load from it as an allocation
-    outside `evm_malloc`, so no transient malloc buffer live across the load
-    sits at the frontier it reads. A function has a dynamic frame when it lies
-    on a cycle of the section's call graph (it is recursive, directly or
-    through other functions) and keeps something in memory across a call: an
-    alloca or object, or a value the backend spills. In a section whose entry
-    stores the slot, entering such a function allocates its frame at the free
-    pointer, and the slot then holds the frame's end. When the function
-    returns and the slot still holds that end, so nothing was allocated since
-    the entry, the slot goes back to the frame's start: a call that allocates
-    nothing returns with the free pointer where it was. Otherwise leaving the
-    frame leaves the slot as it is. The frame is entered on entry to the
-    function and left at its returns, never in between, so outside its calls a
-    function sees the slot change only through its own stores and
-    `evm_malloc`, and a call returns with the slot at or above its value
-    before the call. Every live frame lies below the free pointer, out of
-    reach of the module's allocations and scratch.
+    `evm_malloc`. In a section whose entry stores the slot, where the free
+    pointer is never below the start of the heap, during a call the backend
+    writes nothing at or above the free pointer unless a function the call
+    reaches has a dynamic frame, which its entry places there, or runs
+    `evm_malloc`, whose heap allocation starts there and which that function
+    may write; the rest of the backend's memory (the static arena, spills, the
+    copies it saves around calls) lies below the start of the heap. So a
+    module that writes a buffer above the free pointer, calls functions, and
+    only then stores the free pointer past the buffer (solcore-rs
+    `abi_encode`) is undefined when a function reached in between has a
+    dynamic frame or allocates. The backend treats a literal store to `0x40`
+    as moving the free pointer (it ends heap-base exactness and local malloc
+    promotion), and a literal load from it as an allocation outside
+    `evm_malloc`, so no transient malloc buffer live across the load sits at
+    the frontier it reads. A function has a dynamic frame when it lies on a
+    cycle of the section's call graph (it is recursive, directly or through
+    other functions) and keeps something in memory across a call: an alloca or
+    object, or a value the backend spills. In a section whose entry stores the
+    slot, entering such a function allocates its frame at the free pointer,
+    and the slot then holds the frame's end. When the function returns and the
+    slot still holds that end, so nothing was allocated since the entry, the
+    slot goes back to the frame's start: a call that allocates nothing returns
+    with the free pointer where it was. Otherwise leaving the frame leaves the
+    slot as it is. The frame is entered on entry to the function and left at
+    its returns, never in between, so outside its calls a function sees the
+    slot change only through its own stores and `evm_malloc`, and a call
+    returns with the slot at or above its value before the call. Every live
+    frame lies below the free pointer, out of reach of the module's
+    allocations and scratch.
   - *Fixed address, dynamic length.* In a module that declares a limit, the
     verifier rejects an access at a literal address with a non-constant
     length, terminal payloads included, since nothing bounds it by the limit.
