@@ -3191,15 +3191,16 @@ object @Contract { section runtime { entry %entry; } }
                     "    return v2;\nblock2:\n    jump block0;",
                 );
             }
-            // `evm_msize` keeps the entry from starting the free pointer, so
-            // the first invocation of `%allocate` finds its floor unknown:
-            // the free pointer is zero, or past an allocation.
+            // `evm_msize` keeps the entry from starting the free pointer. With
+            // the first prelude the first invocation of `%allocate` finds it
+            // at zero and its floor unknown; with the second, a persistent
+            // malloc has moved it, and the floor there is known.
             for (level, prelude) in [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::Os]
                 .into_iter()
                 .flat_map(|level| {
                     [
                         "v8.i256 = evm_msize;\n    evm_sstore 0.i256 v8;",
-                        "v8.i256 = evm_msize;\n    evm_sstore 0.i256 v8;\n    v9.*i8 = evm_malloc 448.i256;\n    v10.i256 = ptr_to_int v9 i256;\n    evm_sstore 1.i256 v10;",
+                        "v8.i256 = evm_msize;\n    evm_sstore 0.i256 v8;\n    v9.*i8 = evm_malloc 448.i256;\n    v10.i256 = ptr_to_int v9 i256;\n    evm_mstore 0.i256 v10;",
                     ]
                     .map(|prelude| (level, prelude))
                 })
