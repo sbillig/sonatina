@@ -1,6 +1,8 @@
 //! A record of how the EVM backend lowered a section: the IR machine lowering
-//! read, the machine IR the section's code is emitted from, each step of the
-//! machine stage between the machine IR lowering built and that one
+//! read and the critical-edge split that made it from the IR pipeline's
+//! output (`SectionLowering::pre_machine_steps`), the machine IR the
+//! section's code is emitted from, each step of the machine stage between
+//! the machine IR lowering built and that one
 //! (`SectionLowering::machine_steps`), and what connects the machine IR to
 //! the bytes. It is meant for an external checker that validates each
 //! compilation's bytes against its IR.
@@ -40,8 +42,8 @@ use crate::isa::evm::LateCleanupProfile;
 
 #[derive(Debug, Clone)]
 pub struct SectionLowering {
-    /// The section's module after the backend's IR pipeline: what machine
-    /// lowering reads.
+    /// The section's module after the backend's IR pipeline and its
+    /// critical-edge split: what machine lowering reads.
     pub source_ir: String,
     /// The machine module the section's code is emitted from.
     pub machine_ir: String,
@@ -71,6 +73,11 @@ pub struct SectionLowering {
     pub symbols: Vec<(String, SymbolDef)>,
     /// How the machine stage turned the lowered machine IR into `machine_ir`.
     pub machine_steps: MachineSteps,
+    /// The critical-edge split before machine lowering: `lowered` is each
+    /// function of the section as the IR pipeline left it, and one
+    /// `EdgeSplit` pass of at most one `EdgeSplit` step lists the functions
+    /// the split changed, which then are as `source_ir` writes them.
+    pub pre_machine_steps: MachineSteps,
 }
 
 /// Each transformation of the machine stage, from the machine IR that

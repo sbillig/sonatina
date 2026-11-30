@@ -2,7 +2,10 @@
 //! steps compose to the machine IR the code is emitted from, every snapshot
 //! names each instruction once and keeps the instruction of each value, the
 //! facts of a step name values of its input and hold of it, the record is the
-//! same in every compilation, and recording it changes no byte.
+//! same in every compilation, and recording it changes no byte. The record of
+//! the critical-edge split before machine lowering
+//! (`SectionLowering::pre_machine_steps`) is one such step, which composes to
+//! the IR machine lowering reads.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,7 +18,7 @@ use sonatina_codegen::{
         ObjectArtifact,
         lowering::{
             FuncSnap, GvnOperand, GvnTerm, MachinePassKind, MachineSteps, SectionLowering,
-            StepFacts,
+            StepFacts, StepKind,
         },
     },
 };
@@ -422,12 +425,11 @@ fn check_demanded(name: &str, function: &Function, demanded: &BTreeMap<ValueId, 
     }
 }
 
-/// Composing `lowered` with the steps gives the functions of `machine_ir`,
-/// every snapshot passes `check_snap`, the facts of each step pass
+/// Composing `lowered` with `steps` gives the functions of the module text
+/// `ir`, every snapshot passes `check_snap`, the facts of each step pass
 /// `check_facts`, and the passes that read function behavior list it for
 /// every function of the section.
-fn check_steps(lowering: &SectionLowering) {
-    let steps = &lowering.machine_steps;
+fn check_steps(steps: &MachineSteps, ir: &str) {
     let mut current: BTreeMap<_, _> = steps
         .lowered
         .iter()
@@ -437,7 +439,7 @@ fn check_steps(lowering: &SectionLowering) {
     for snap in &steps.lowered {
         check_snap(snap, defs.entry(snap.func.as_str()).or_default());
     }
-    let machine = func_texts(&lowering.machine_ir);
+    let machine = func_texts(ir);
     for pass in &steps.passes {
         let reads_behavior = matches!(
             pass.kind,
@@ -476,13 +478,7 @@ fn check_steps(lowering: &SectionLowering) {
                     "{name}: {:?} lists it unchanged",
                     step.kind
                 );
-                check_facts(
-                    input,
-                    &func.out,
-                    &func.facts,
-                    &lowering.machine_ir,
-                    &machine[name],
-                );
+                check_facts(input, &func.out, &func.facts, ir, &machine[name]);
                 *input = &func.out;
                 check_snap(&func.out, defs.get_mut(name).unwrap());
             }
@@ -497,13 +493,34 @@ fn check_steps(lowering: &SectionLowering) {
     }
 }
 
-/// The machine steps of each section of `artifacts`.
-fn machine_steps(artifacts: &[ObjectArtifact]) -> Vec<&MachineSteps> {
+/// The steps before and in the machine stage of each section of `artifacts`.
+fn step_records(artifacts: &[ObjectArtifact]) -> Vec<(&MachineSteps, &MachineSteps)> {
     artifacts
         .iter()
         .flat_map(|artifact| artifact.sections.values())
-        .map(|section| &section.lowering.as_ref().unwrap().machine_steps)
+        .map(|section| {
+            let lowering = section.lowering.as_ref().unwrap();
+            (&lowering.pre_machine_steps, &lowering.machine_steps)
+        })
         .collect()
+}
+
+/// The steps of `machine_steps` and `pre_machine_steps` compose to the
+/// machine IR and to the source IR; the split is one `EdgeSplit` pass of at
+/// most one `EdgeSplit` step.
+fn check_lowering(lowering: &SectionLowering) {
+    check_steps(&lowering.machine_steps, &lowering.machine_ir);
+    check_steps(&lowering.pre_machine_steps, &lowering.source_ir);
+    let [pass] = &lowering.pre_machine_steps.passes[..] else {
+        panic!("the split is not one pass");
+    };
+    assert_eq!(pass.kind, MachinePassKind::EdgeSplit);
+    assert!(pass.steps.len() <= 1);
+    assert!(
+        pass.steps
+            .iter()
+            .all(|step| step.kind == StepKind::EdgeSplit)
+    );
 }
 
 #[dir_test(dir: "$CARGO_MANIFEST_DIR/test_files/evm", glob: "*.sntn")]
@@ -522,18 +539,82 @@ fn machine_steps_compose_to_the_machine_ir(fixture: Fixture<&str>) {
         for (plain, recorded) in plain.iter().zip(&recorded) {
             for ((name, plain), (_, recorded)) in plain.sections.iter().zip(&recorded.sections) {
                 assert_eq!(plain.bytes, recorded.bytes, "{name:?} at {opt:?}");
-                check_steps(recorded.lowering.as_ref().unwrap());
+                check_lowering(recorded.lowering.as_ref().unwrap());
             }
         }
         let again = one_thread
             .install(|| compile(source, opt, true))
             .expect("fixture compiles");
         assert_eq!(
-            machine_steps(&recorded),
-            machine_steps(&again),
+            step_records(&recorded),
+            step_records(&again),
             "{opt:?}: the record differs between compilations"
         );
     }
+}
+
+/// The edge `block0 -> block2` of `%f` is critical, so the split before
+/// machine lowering adds a block to `%f` alone, and only `%f` is in its step.
+#[test]
+fn pre_machine_steps_list_the_split_function() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+
+func private %f(v0.i256) -> i256 {
+    block0:
+        v1.i1 = lt v0 2.i256;
+        br v1 block1 block2;
+
+    block1:
+        jump block2;
+
+    block2:
+        v2.i256 = phi (1.i256 block0) (2.i256 block1);
+        return v2;
+}
+
+func private %g(v0.i256) -> i256 {
+    block0:
+        v1.i256 = add v0 1.i256;
+        return v1;
+}
+
+func public %entry() {
+    block0:
+        v0.i256 = evm_calldata_load 0.i32;
+        v1.i256 = call %f v0;
+        v2.i256 = call %g v1;
+        mstore 0.i256 v2 i256;
+        evm_return 0.i256 32.i256;
+}
+
+object @Contract {
+  section runtime {
+    entry %entry;
+  }
+}
+"#;
+    let plain = compile(source, OptLevel::O0, false).expect("fixture compiles");
+    let recorded = compile(source, OptLevel::O0, true).expect("fixture compiles");
+    let section = recorded[0].sections.values().next().unwrap();
+    assert_eq!(
+        plain[0].sections.values().next().unwrap().bytes,
+        section.bytes
+    );
+    let lowering = section.lowering.as_ref().unwrap();
+    check_lowering(lowering);
+    let steps = &lowering.pre_machine_steps;
+    let [step] = &steps.passes[0].steps[..] else {
+        panic!("the split changed nothing");
+    };
+    let names: Vec<_> = step
+        .funcs
+        .iter()
+        .map(|func| func.out.func.as_str())
+        .collect();
+    assert_eq!(names, ["f"]);
+    let lowered = steps.lowered.iter().find(|snap| snap.func == "f").unwrap();
+    assert_eq!(step.funcs[0].out.insts.len(), lowered.insts.len() + 1);
 }
 
 /// `check_demanded` on the function `machine_steps_record_demanded_bits_of_dropped_mask`

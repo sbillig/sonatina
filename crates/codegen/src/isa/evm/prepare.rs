@@ -101,6 +101,7 @@ pub(crate) struct PreparedLowering {
     pub(crate) entry_free_ptr: Option<u32>,
     pub(crate) entry_free_ptr_checked: bool,
     pub(crate) machine_steps: MachineSteps,
+    pub(crate) pre_machine_steps: MachineSteps,
 }
 
 /// Where memory placement put a function's allocations and spill reserves.
@@ -112,6 +113,7 @@ pub(crate) struct FuncPlacementLowering {
 }
 
 impl PreparedLowering {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         source: &Module,
         funcs: &[FuncRef],
@@ -120,6 +122,7 @@ impl PreparedLowering {
         spill_reserves: &FxHashMap<FuncRef, BackendSpillReserve>,
         lowered_blocks: FxHashMap<FuncRef, Vec<(BlockId, BlockId)>>,
         machine_steps: MachineSteps,
+        pre_machine_steps: MachineSteps,
     ) -> Self {
         let mut source_blocks = FxHashMap::default();
         let mut placements = FxHashMap::default();
@@ -229,6 +232,7 @@ impl PreparedLowering {
             entry_free_ptr_checked: placement.section_entry_free_ptr.is_some()
                 && placement.section_entry_reentered,
             machine_steps,
+            pre_machine_steps,
         }
     }
 }
@@ -940,7 +944,16 @@ fn prepare_machine_section_after_pipeline(
     membership: SectionMembership,
 ) -> Result<EvmPreparedSection, String> {
     let source_module = work.module();
+    let pre = backend
+        .record_lowering
+        .then(|| StepRecorder::new(source_module, &funcs));
     let pre_analyses = compute_high_evm_pre_analyses(source_module, &funcs, backend, &ptr_escape);
+    // The splitter ran in the analyses, which change nothing else.
+    let pre_machine_steps = pre.map(|mut pre| {
+        let kind = (MachinePassKind::EdgeSplit, StepKind::EdgeSplit);
+        StepRecorder::run_pass(Some(&mut pre), source_module, &funcs, kind, |_| {});
+        pre.finish(backend.late_cleanup_profile)
+    });
     let schedule = CallGraphSchedule::compute(source_module, &funcs);
     let fixed_reservations = scan_fixed_reservations(
         source_module,
@@ -1382,9 +1395,8 @@ fn prepare_machine_section_after_pipeline(
             }
             let mut globals: Vec<_> = membership.globals.iter().copied().collect();
             globals.sort_unstable();
-            let lowering = recorder
-                .zip(lowered_blocks)
-                .map(|(recorder, lowered_blocks)| {
+            let lowering = recorder.zip(lowered_blocks).zip(pre_machine_steps).map(
+                |((recorder, lowered_blocks), pre_machine_steps)| {
                     PreparedLowering::new(
                         source_module,
                         &funcs,
@@ -1393,8 +1405,10 @@ fn prepare_machine_section_after_pipeline(
                         &backend_spills.reserves,
                         lowered_blocks,
                         recorder.finish(backend.late_cleanup_profile),
+                        pre_machine_steps,
                     )
-                });
+                },
+            );
             return Ok(EvmPreparedSection {
                 work: machine.work,
                 funcs,
