@@ -525,7 +525,7 @@ block0:
             );
             verify_module_or_panic(&module, &config);
             ObjectAggregateAbi::new(ObjectAggregateAbiConfig::default())
-                .lower_to_memory(&module, false)
+                .lower_to_memory(&module, false, None)
                 .unwrap();
             AggregateExpandAbi::default().run(&module);
             verify_module_or_panic(&module, &config);
@@ -605,7 +605,7 @@ block0:
             );
             verify_module_or_panic(&module, &config);
             ObjectAggregateAbi::new(ObjectAggregateAbiConfig::default())
-                .lower_to_memory(&module, false)
+                .lower_to_memory(&module, false, None)
                 .unwrap();
             verify_module_or_panic(&module, &config);
             let args = module

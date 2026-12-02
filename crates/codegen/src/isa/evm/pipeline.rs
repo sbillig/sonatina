@@ -36,8 +36,8 @@ use super::{
 pub(crate) struct EvmPipelineArtifacts {
     pub(crate) funcs: Vec<FuncRef>,
     pub(crate) ptr_escape: PtrEscapeSummaries,
-    /// The record of the last phases, from `memory_legalization` on, if the
-    /// backend records the lowering.
+    /// The record of the phases, from the selection of the section's
+    /// functions, if the backend records the lowering.
     pub(crate) recorder: Option<StepRecorder>,
 }
 
@@ -73,6 +73,10 @@ impl<'a> EvmPipeline<'a> {
             recorder: None,
         };
         let optional_cleanup = self.backend.late_cleanup_profile != LateCleanupProfile::Off;
+        ctx.recorder = self
+            .backend
+            .record_lowering
+            .then(|| StepRecorder::new_with_decls(ctx.module(), &ctx.funcs));
         let _span = info_span!(
             "sonatina.codegen.evm.pipeline.run",
             funcs = ctx.funcs.len(),
@@ -85,34 +89,51 @@ impl<'a> EvmPipeline<'a> {
             "mandatory",
             EvmPipelineContext::run_const_lowering,
         )?;
-        if optional_cleanup {
-            ctx.run_phase(
-                "object_combine",
-                "optional",
-                EvmPipelineContext::run_object_combine,
-            )?;
-        }
+        // The pass is recorded, empty, where the phase does not run.
+        ctx.record_pass(
+            (
+                MachinePassKind::ObjectCombine,
+                Some(StepKind::ObjectCombine),
+            ),
+            |ctx| {
+                if optional_cleanup {
+                    ctx.run_phase(
+                        "object_combine",
+                        "optional",
+                        EvmPipelineContext::run_object_combine,
+                    )
+                } else {
+                    Ok(())
+                }
+            },
+        )?;
         ctx.run_phase(
             "object_abi_and_type_lowering",
             "mandatory",
             EvmPipelineContext::run_object_abi_and_type_lowering,
         )?;
-        if optional_cleanup {
-            ctx.run_phase(
-                "aggregate_cleanup",
-                "optional",
-                EvmPipelineContext::run_aggregate_cleanup,
-            )?;
-        }
+        ctx.record_pass(
+            (
+                MachinePassKind::AggregateCleanup,
+                Some(StepKind::AggregateCleanup),
+            ),
+            |ctx| {
+                if optional_cleanup {
+                    ctx.run_phase(
+                        "aggregate_cleanup",
+                        "optional",
+                        EvmPipelineContext::run_aggregate_cleanup,
+                    )
+                } else {
+                    Ok(())
+                }
+            },
+        )?;
         ctx.run_phase(
             "validate_lowering_ir",
             "mandatory",
             EvmPipelineContext::run_validate_lowering_ir,
         )?;
-        ctx.recorder = self
-            .backend
-            .record_lowering
-            .then(|| StepRecorder::new(ctx.module(), &ctx.funcs));
         ctx.run_phase(
             "memory_legalization",
             "mandatory",
@@ -190,6 +211,25 @@ impl EvmPipelineContext<'_> {
         phase(self)
     }
 
+    /// Runs `run`, recorded, if the pipeline records, as the pass `kind` with
+    /// the step `step`, if it has one. The pass lists what `run` changed of
+    /// the module: its functions, its declarations and the set of its
+    /// functions, which `self.funcs` is afterwards.
+    fn record_pass<R>(
+        &mut self,
+        (kind, step): (MachinePassKind, Option<StepKind>),
+        run: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let Some(mut recorder) = self.recorder.take() else {
+            return run(self);
+        };
+        recorder.begin_module_pass(self.module(), kind);
+        let result = run(self);
+        recorder.end_module_pass(self.module(), step, Some(&self.funcs));
+        self.recorder = Some(recorder);
+        result
+    }
+
     fn run_pass_round(&mut self, mode: &'static str, passes: &[Pass]) {
         let _span = debug_span!(
             "sonatina.codegen.evm.pipeline.optimize",
@@ -230,16 +270,27 @@ impl EvmPipelineContext<'_> {
 
     fn run_const_lowering(&mut self) -> Result<(), String> {
         // Specializing clones functions, which O0 output leaves out.
-        if self.backend.late_cleanup_profile != LateCleanupProfile::Off
-            && specialize_private_constrefs(self.module(), &self.funcs).changed
-        {
-            run_dead_arg_elim(self.module(), &self.roots, DeadArgElimConfig::default());
-            self.refresh_section_funcs();
-            self.func_behavior_dirty = true;
-            self.run_pass_round("constref_specialize", &[Pass::Sccp, Pass::CfgCleanup]);
-            self.refresh_section_funcs();
-        }
-        ConstDataLower::default().run(self.module());
+        self.record_pass(
+            (
+                MachinePassKind::ConstrefSpecialize,
+                Some(StepKind::ConstrefSpecialize),
+            ),
+            |ctx| {
+                if ctx.backend.late_cleanup_profile != LateCleanupProfile::Off
+                    && specialize_private_constrefs(ctx.module(), &ctx.funcs).changed
+                {
+                    run_dead_arg_elim(ctx.module(), &ctx.roots, DeadArgElimConfig::default());
+                    ctx.refresh_section_funcs();
+                    ctx.func_behavior_dirty = true;
+                    ctx.run_pass_round("constref_specialize", &[Pass::Sccp, Pass::CfgCleanup]);
+                    ctx.refresh_section_funcs();
+                }
+            },
+        );
+        self.record_pass(
+            (MachinePassKind::ConstData, Some(StepKind::ConstData)),
+            |ctx| ConstDataLower::default().run(ctx.module()),
+        );
         self.func_behavior_dirty = true;
         Ok(())
     }
@@ -250,18 +301,33 @@ impl EvmPipelineContext<'_> {
     }
 
     fn run_object_abi_and_type_lowering(&mut self) -> Result<(), String> {
+        let module = self.work.module();
         ObjectAggregateAbi::default().lower_to_memory(
-            self.module(),
+            module,
             self.backend.late_cleanup_profile != LateCleanupProfile::Off,
+            self.recorder.as_mut(),
         )?;
-        AggregateExpandAbi::default().run(self.module());
-        self.refresh_section_funcs();
+        self.record_pass(
+            (MachinePassKind::ExpandAbi, Some(StepKind::ExpandAbi)),
+            |ctx| AggregateExpandAbi::default().run(ctx.module()),
+        );
+        self.record_pass((MachinePassKind::PruneFuncs, None), |ctx| {
+            ctx.refresh_section_funcs()
+        });
         self.ensure_only_section_funcs_remain()?;
-        legalize_evm_section(self.module(), &self.funcs);
+        legalize_evm_section(module, &self.funcs, self.recorder.as_mut());
         self.func_behavior_dirty = true;
-        if self.backend.late_cleanup_profile == LateCleanupProfile::Off {
-            self.run_pass_round("post_evm_legalize", &[Pass::CfgCleanup]);
-        }
+        self.record_pass(
+            (
+                MachinePassKind::PostEvmLegalizeCfgCleanup,
+                Some(StepKind::PostEvmLegalizeCfgCleanup),
+            ),
+            |ctx| {
+                if ctx.backend.late_cleanup_profile == LateCleanupProfile::Off {
+                    ctx.run_pass_round("post_evm_legalize", &[Pass::CfgCleanup]);
+                }
+            },
+        );
         Ok(())
     }
 
@@ -328,7 +394,9 @@ impl EvmPipelineContext<'_> {
     }
 
     fn run_validate_lowering_ir(&mut self) -> Result<(), String> {
-        self.refresh_section_funcs();
+        self.record_pass((MachinePassKind::PostValidatePrune, None), |ctx| {
+            ctx.refresh_section_funcs()
+        });
 
         if let Some((_, message)) = collect_unsupported_evm_calls(self.module(), &self.funcs, None)
             .into_iter()

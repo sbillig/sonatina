@@ -24,48 +24,7 @@ impl<'a> ModuleWriter<'a> {
     }
 
     pub fn write(&mut self, w: &mut impl io::Write) -> io::Result<()> {
-        // Write target.
-        writeln!(w, "target = \"{}\"", self.module.ctx.triple)?;
-        if let Some(limit) = self.module.ctx.evm_fixed_memory_limit() {
-            writeln!(w, "evm_fixed_memory_limit = {limit:#x}")?;
-        }
-        writeln!(w)?;
-
-        // Write struct types defined in the module.
-        self.module.ctx.with_ty_store(|s| {
-            let mut has_type_def = false;
-            for s in s.all_struct_data() {
-                has_type_def = true;
-                s.write(w, &self.module.ctx)?;
-                writeln!(w)?;
-            }
-
-            for enum_ in s.all_enum_data() {
-                has_type_def = true;
-                enum_.write(w, &self.module.ctx)?;
-                writeln!(w)?;
-            }
-
-            if has_type_def {
-                writeln!(w)?;
-            }
-
-            io::Result::Ok(())
-        })?;
-
-        // Write module level global variables.
-        self.module.ctx.with_gv_store(|s| {
-            for gv in s.all_gv_data() {
-                gv.write(w, &self.module.ctx)?;
-                writeln!(w)?;
-            }
-
-            if !s.is_empty() {
-                writeln!(w)?;
-            }
-
-            io::Result::Ok(())
-        })?;
+        self.write_decls(w)?;
 
         let (func_defs, func_decls): (Vec<_>, Vec<_>) = self
             .module
@@ -116,9 +75,66 @@ impl<'a> ModuleWriter<'a> {
         Ok(())
     }
 
+    /// Writes what precedes the functions: the target, the fixed memory limit,
+    /// the struct and enum types and the global variables. Reads the module
+    /// only.
+    pub fn write_decls(&self, w: &mut impl io::Write) -> io::Result<()> {
+        // Write target.
+        writeln!(w, "target = \"{}\"", self.module.ctx.triple)?;
+        if let Some(limit) = self.module.ctx.evm_fixed_memory_limit() {
+            writeln!(w, "evm_fixed_memory_limit = {limit:#x}")?;
+        }
+        writeln!(w)?;
+
+        // Write struct types defined in the module.
+        self.module.ctx.with_ty_store(|s| {
+            let mut has_type_def = false;
+            for s in s.all_struct_data() {
+                has_type_def = true;
+                s.write(w, &self.module.ctx)?;
+                writeln!(w)?;
+            }
+
+            for enum_ in s.all_enum_data() {
+                has_type_def = true;
+                enum_.write(w, &self.module.ctx)?;
+                writeln!(w)?;
+            }
+
+            if has_type_def {
+                writeln!(w)?;
+            }
+
+            io::Result::Ok(())
+        })?;
+
+        // Write module level global variables.
+        self.module.ctx.with_gv_store(|s| {
+            for gv in s.all_gv_data() {
+                gv.write(w, &self.module.ctx)?;
+                writeln!(w)?;
+            }
+
+            if !s.is_empty() {
+                writeln!(w)?;
+            }
+
+            io::Result::Ok(())
+        })?;
+
+        Ok(())
+    }
+
     pub fn dump_string(&mut self) -> String {
         let mut s = Vec::new();
         self.write(&mut s).unwrap();
+        unsafe { String::from_utf8_unchecked(s) }
+    }
+
+    /// The text `write_decls` writes.
+    pub fn decls_string(&self) -> String {
+        let mut s = Vec::new();
+        self.write_decls(&mut s).unwrap();
         unsafe { String::from_utf8_unchecked(s) }
     }
 }

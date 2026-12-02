@@ -76,14 +76,20 @@ pub struct SectionLowering {
     pub symbols: Vec<(String, SymbolDef)>,
     /// How the machine stage turned the lowered machine IR into `machine_ir`.
     pub machine_steps: MachineSteps,
-    /// The memory legalization and the last passes of the IR pipeline and the
+    /// Every pass from the selection of the section's functions to the
     /// critical-edge split that made `source_ir`: `lowered` is each function of
-    /// the section just before the memory legalization, and the passes are
-    /// always `LegalizeEdgeSplit`, `MemLegalize`, `MemCleanup`,
-    /// `RawMemoryCleanup`, `FoldFresh`, `KeccakWords`, `PromoteMallocs`,
-    /// `UnitErasure` and `EdgeSplit`, in that order. Each has no
-    /// `func_behavior` and default facts. All but `MemCleanup` have at most one
-    /// step, of the kind that matches them, listing the functions the pass
+    /// the section just after its selection, `decls` the declarations of its
+    /// module, and the passes are always `ConstrefSpecialize`, `ConstData`,
+    /// `ObjectCombine`, `ObjOutParam`, `ObjByvalAbi`, `ObjAbiElide`,
+    /// `ObjLoadStore`, `ObjLower`, `ExpandAbi`, `PruneFuncs`, `EvmLegalize`,
+    /// `EvmLegalizeAdce`, `EvmLegalizeCfgCleanup`, `PostEvmLegalizeCfgCleanup`,
+    /// `AggregateCleanup`, `PostValidatePrune`, `LegalizeEdgeSplit`,
+    /// `MemLegalize`, `MemCleanup`, `RawMemoryCleanup`, `FoldFresh`,
+    /// `KeccakWords`, `PromoteMallocs`, `UnitErasure` and `EdgeSplit`, in that
+    /// order. The two prunes have no step, and `EvmLegalizeCfgCleanup` and
+    /// `PostEvmLegalizeCfgCleanup` have the `func_behavior` their cleanup read;
+    /// no other has any, and no step has facts. Every other pass has at most
+    /// one step, of the kind that matches it, listing the functions the pass
     /// changed; `MemCleanup` has any number, each of kind `DeadSlots`,
     /// `MemAdce` or `MemCfgCleanup`. `machine_steps` has none of these but
     /// `EdgeSplit`.
@@ -99,14 +105,20 @@ pub struct MachineSteps {
     /// The profile the passes ran under, which decides which of them run.
     pub profile: LateCleanupProfile,
     /// Every function of the section as the first pass found it: as lowering
-    /// built it, for `machine_steps`, and for `pre_machine_steps`, just before
-    /// the memory legalization.
+    /// built it, for `machine_steps`, and for `pre_machine_steps`, just after
+    /// the section's functions were selected, in the order the pipeline kept
+    /// them in.
     pub lowered: Vec<FuncSnap>,
+    /// The declarations of the section's module that `lowered` is read with,
+    /// in the module writer's text: the target, the fixed memory limit, the
+    /// struct and enum types and the global variables. `None` for
+    /// `machine_steps`.
+    pub decls: Option<String>,
     /// The passes in the order they ran. Every function finishes a pass
-    /// before any starts the next, but for the first three passes of
-    /// `pre_machine_steps`, which the legalization runs on one function after
-    /// another and which are recorded as if each ran on all of them in turn:
-    /// a function's passes depend on no other function.
+    /// before any starts the next, but for the passes of `pre_machine_steps`
+    /// that the EVM legalization and the memory legalization run on one
+    /// function after another, which are recorded as if each ran on all of
+    /// them in turn: a function's passes depend on no other function.
     pub passes: Vec<MachinePass>,
 }
 
@@ -118,6 +130,14 @@ pub struct MachinePass {
     /// changes did not lead the round to analyze it again. `None` for a pass
     /// that reads none.
     pub func_behavior: Option<Vec<FuncSummary>>,
+    /// The declarations of the module after the pass, if it changed them.
+    /// Only in `pre_machine_steps`, where a pass that runs on one function
+    /// after another puts the change of all in its first pass.
+    pub decls: Option<String>,
+    /// The functions the pass added, as they were when it ended, and the names
+    /// of those it dropped. Only in `pre_machine_steps`.
+    pub added: Vec<FuncSnap>,
+    pub removed: Vec<String>,
     /// The steps of the pass in order. A function a step did not change is
     /// not in it, and a step that changed no function is left out.
     pub steps: Vec<MachineStep>,
@@ -140,12 +160,15 @@ pub struct FuncSummary {
     pub mutates: bool,
 }
 
-/// The pass of a `MachinePass`. `LegalizeEdgeSplit`, `MemLegalize`,
+/// The pass of a `MachinePass`. `ConstrefSpecialize` to `PostValidatePrune`
+/// are the passes of the EVM pipeline between the selection of the section's
+/// functions and the memory legalization, `LegalizeEdgeSplit`, `MemLegalize`,
 /// `MemCleanup` and `RawMemoryCleanup` are the memory legalization and the
 /// cleanup after it, and `FoldFresh`, `KeccakWords`, `PromoteMallocs` and
 /// `UnitErasure` the passes of the IR pipeline after them, all of
 /// `SectionLowering::pre_machine_steps` only; `EdgeSplit` is in both records;
-/// the others are in `machine_steps` only.
+/// the others are in `machine_steps` only. `PruneFuncs` and `PostValidatePrune`
+/// drop the functions unreachable from the section's roots and have no step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MachinePassKind {
     CfgCleanup,
@@ -158,6 +181,22 @@ pub enum MachinePassKind {
     LowerSwitches,
     BranchConditions,
     CoalesceCopies,
+    ConstrefSpecialize,
+    ConstData,
+    ObjectCombine,
+    ObjOutParam,
+    ObjByvalAbi,
+    ObjAbiElide,
+    ObjLoadStore,
+    ObjLower,
+    ExpandAbi,
+    PruneFuncs,
+    EvmLegalize,
+    EvmLegalizeAdce,
+    EvmLegalizeCfgCleanup,
+    PostEvmLegalizeCfgCleanup,
+    AggregateCleanup,
+    PostValidatePrune,
     LegalizeEdgeSplit,
     MemLegalize,
     MemCleanup,
@@ -201,6 +240,20 @@ pub enum StepKind {
     LowerSwitches,
     BranchConditions,
     CoalesceCopies,
+    ConstrefSpecialize,
+    ConstData,
+    ObjectCombine,
+    ObjOutParam,
+    ObjByvalAbi,
+    ObjAbiElide,
+    ObjLoadStore,
+    ObjLower,
+    ExpandAbi,
+    EvmLegalize,
+    EvmLegalizeAdce,
+    EvmLegalizeCfgCleanup,
+    PostEvmLegalizeCfgCleanup,
+    AggregateCleanup,
     LegalizeEdgeSplit,
     MemLegalize,
     DeadSlots,

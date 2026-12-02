@@ -3,7 +3,12 @@
 
 use std::{collections::BTreeMap, mem};
 
-use sonatina_ir::{Function, Module, ir_writer::FuncWriter, module::FuncRef};
+use rustc_hash::FxHashSet;
+use sonatina_ir::{
+    Function, Module,
+    ir_writer::{FuncWriter, ModuleWriter},
+    module::FuncRef,
+};
 
 use super::pipeline::Pass;
 use crate::{
@@ -94,15 +99,41 @@ impl StepLog {
     }
 }
 
+/// The declarations of `module` as the module writer writes them: what the
+/// functions of a section are read with. Reads the module only.
+pub(crate) fn decls_text(module: &Module) -> String {
+    ModuleWriter::new(module).decls_string()
+}
+
+/// Whether passes of `kind` read the function behavior of the module.
+fn reads_behavior(kind: MachinePassKind) -> bool {
+    matches!(
+        kind,
+        MachinePassKind::CfgCleanup
+            | MachinePassKind::ScalarCanonicalize
+            | MachinePassKind::Sccp
+            | MachinePassKind::Gvn
+            | MachinePassKind::Adce
+            | MachinePassKind::EvmLegalizeCfgCleanup
+            | MachinePassKind::PostEvmLegalizeCfgCleanup
+    )
+}
+
 /// Records the passes over a section's functions (`MachineSteps`) as they
 /// run.
 pub(crate) struct StepRecorder {
     lowered: Vec<FuncSnap>,
+    /// The declarations `lowered` is read with, if the record has them, and the
+    /// declarations as the last pass left them.
+    start_decls: Option<String>,
+    decls: Option<String>,
     passes: Vec<MachinePass>,
     /// Each function as the last pass left it, in the section's order.
     current: Vec<FuncSnap>,
     /// The passes running, in order, each with the function behavior it reads.
     running: Option<Vec<(MachinePassKind, Option<Vec<FuncSummary>>)>>,
+    /// The pass of a module recorded by its result.
+    running_module: Option<MachinePassKind>,
 }
 
 impl StepRecorder {
@@ -119,8 +150,22 @@ impl StepRecorder {
         Self {
             current: lowered.clone(),
             lowered,
+            start_decls: None,
+            decls: None,
             passes: Vec::new(),
             running: None,
+            running_module: None,
+        }
+    }
+
+    /// `new`, which also records the declarations of `module`, and the
+    /// changes of passes to the set of its functions.
+    pub(crate) fn new_with_decls(module: &Module, funcs: &[FuncRef]) -> Self {
+        let decls = decls_text(module);
+        Self {
+            start_decls: Some(decls.clone()),
+            decls: Some(decls),
+            ..Self::new(module, funcs)
         }
     }
 
@@ -128,8 +173,38 @@ impl StepRecorder {
         MachineSteps {
             profile,
             lowered: self.lowered,
+            decls: self.start_decls,
             passes: self.passes,
         }
+    }
+
+    /// Checks, in a debug build, that the module is as the last pass left it.
+    fn assert_unchanged(&self, module: &Module, what: &str) {
+        debug_assert!(
+            self.current.iter().all(|snap| {
+                module.func_store.view(snap.func_ref, |function| {
+                    FuncSnap::capture(snap.func_ref, function) == *snap
+                })
+            }),
+            "{what}: a function changed outside the recorded passes"
+        );
+        debug_assert!(
+            self.decls
+                .as_ref()
+                .is_none_or(|decls| *decls == decls_text(module)),
+            "{what}: the declarations changed outside the recorded passes"
+        );
+    }
+
+    /// The declarations after the passes just recorded, if they differ from
+    /// the last recorded.
+    fn changed_decls(&mut self, module: &Module) -> Option<String> {
+        let decls = self.decls.as_mut()?;
+        let now = decls_text(module);
+        (now != *decls).then(|| {
+            decls.clone_from(&now);
+            now
+        })
     }
 
     /// Starts the passes `kinds` over `module`: the log of each function, in
@@ -140,25 +215,8 @@ impl StepRecorder {
         module: &Module,
         kinds: &[MachinePassKind],
     ) -> Vec<StepLog> {
-        debug_assert!(
-            self.current.iter().all(|snap| {
-                module.func_store.view(snap.func_ref, |function| {
-                    FuncSnap::capture(snap.func_ref, function) == *snap
-                })
-            }),
-            "{kinds:?}: a function changed outside the recorded passes"
-        );
+        self.assert_unchanged(module, &format!("{kinds:?}"));
         // The passes that read function effects, of calls in particular.
-        let reads_behavior = |kind| {
-            matches!(
-                kind,
-                MachinePassKind::CfgCleanup
-                    | MachinePassKind::ScalarCanonicalize
-                    | MachinePassKind::Sccp
-                    | MachinePassKind::Gvn
-                    | MachinePassKind::Adce
-            )
-        };
         self.running = Some(
             kinds
                 .iter()
@@ -178,8 +236,9 @@ impl StepRecorder {
 
     /// Ends the running passes with the logs of the functions, in the
     /// section's order: the steps of a phase and round of every function
-    /// are one step.
-    pub(crate) fn end_passes(&mut self, logs: Vec<StepLog>) {
+    /// are one step. Any change of the declarations of `module` since the
+    /// passes began is recorded with the first of them.
+    pub(crate) fn end_passes(&mut self, module: &Module, logs: Vec<StepLog>) {
         let running = self.running.take().expect("passes are running");
         let mut steps = BTreeMap::<_, MachineStep>::new();
         for log in logs {
@@ -206,15 +265,109 @@ impl StepRecorder {
             .map(|(kind, func_behavior)| MachinePass {
                 kind,
                 func_behavior,
+                decls: None,
+                added: Vec::new(),
+                removed: Vec::new(),
                 steps: Vec::new(),
             })
             .collect();
+        passes[0].decls = self.changed_decls(module);
         for ((pass, ..), step) in steps {
             if !step.funcs.is_empty() {
                 passes[pass].steps.push(step);
             }
         }
         self.passes.extend(passes);
+    }
+
+    /// Starts the pass `kind`, which `end_module_pass` records by what it
+    /// changed of the module, whichever of its functions it adds, drops or
+    /// changes, and its declarations.
+    pub(crate) fn begin_module_pass(&mut self, module: &Module, kind: MachinePassKind) {
+        self.assert_unchanged(module, &format!("{kind:?}"));
+        self.running_module = Some(kind);
+    }
+
+    /// Ends the pass `begin_module_pass` started: its one step, of kind `step`
+    /// if it has one, lists the functions it changed, in the section's order;
+    /// the pass lists the functions it added, as they are now, and the names
+    /// of those it dropped. `order` is the functions of `module` in the order
+    /// the next passes keep them in.
+    pub(crate) fn end_module_pass(
+        &mut self,
+        module: &Module,
+        step: Option<StepKind>,
+        order: Option<&[FuncRef]>,
+    ) {
+        let kind = self
+            .running_module
+            .take()
+            .expect("a module pass is running");
+        // A record with declarations follows the set of functions of the
+        // module; the others have the functions they began with.
+        let follows = self.decls.is_some();
+        let present: FxHashSet<_> = module.func_store.funcs().into_iter().collect();
+        let known: FxHashSet<_> = self.current.iter().map(|snap| snap.func_ref).collect();
+        let mut removed = Vec::new();
+        let mut changed = Vec::new();
+        let mut next = Vec::new();
+        for snap in mem::take(&mut self.current) {
+            if follows && !present.contains(&snap.func_ref) {
+                removed.push(snap.func);
+                continue;
+            }
+            let out = module.func_store.view(snap.func_ref, |function| {
+                FuncSnap::capture(snap.func_ref, function)
+            });
+            if out != snap {
+                changed.push(FuncStep {
+                    out: out.clone(),
+                    facts: StepFacts::default(),
+                });
+            }
+            next.push(out);
+        }
+        let mut added: Vec<_> = present
+            .difference(&known)
+            .copied()
+            .filter(|_| follows)
+            .collect();
+        added.sort_unstable();
+        let added: Vec<_> = added
+            .into_iter()
+            .map(|func| {
+                module
+                    .func_store
+                    .view(func, |function| FuncSnap::capture(func, function))
+            })
+            .collect();
+        next.extend(added.iter().cloned());
+        if let Some(order) = order {
+            assert_eq!(order.len(), next.len(), "{kind:?}: the functions kept");
+            let rank: BTreeMap<_, _> = order.iter().enumerate().map(|(i, &f)| (f, i)).collect();
+            next.sort_by_key(|snap| rank[&snap.func_ref]);
+        }
+        self.current = next;
+        assert!(
+            step.is_some() || changed.is_empty(),
+            "{kind:?}: a pass without a step changed a function"
+        );
+        let decls = self.changed_decls(module);
+        self.passes.push(MachinePass {
+            kind,
+            func_behavior: reads_behavior(kind).then(|| func_behavior::export(module)),
+            decls,
+            added,
+            removed,
+            steps: step
+                .filter(|_| !changed.is_empty())
+                .map(|kind| MachineStep {
+                    kind,
+                    funcs: changed,
+                })
+                .into_iter()
+                .collect(),
+        });
     }
 
     /// Runs `run`, which changes functions of `module`, recorded, if
@@ -228,14 +381,9 @@ impl StepRecorder {
         let Some(recorder) = recorder else {
             return run();
         };
-        let mut logs = recorder.begin_passes(module, &[kind]);
+        recorder.begin_module_pass(module, kind);
         let result = run();
-        for log in &mut logs {
-            module.func_store.view(log.snap.func_ref, |function| {
-                StepLog::step(&mut Some(&mut *log), 0, step, function, None);
-            });
-        }
-        recorder.end_passes(logs);
+        recorder.end_module_pass(module, Some(step), None);
         result
     }
 
@@ -261,11 +409,12 @@ impl StepRecorder {
         };
         let mut logs = recorder.begin_passes(module, kinds);
         for (&func, log) in funcs.iter().zip(&mut logs) {
+            debug_assert_eq!(func, log.snap.func_ref, "the logs follow the functions");
             module
                 .func_store
                 .modify(func, |function| run(func, function, Some(log)));
         }
-        recorder.end_passes(logs);
+        recorder.end_passes(module, logs);
     }
 
     /// Runs `run` on each of `funcs` of `module` in turn, recorded, if

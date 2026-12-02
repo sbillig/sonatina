@@ -348,8 +348,13 @@ impl AggregateLowerToMemoryLegalize {
         loop {
             let removed_slots = self.remove_dead_materialized_slots(func);
             StepLog::step(&mut steps, phase, StepKind::DeadSlots, func, None);
-            let removed_dead =
-                AdceSolver::new().run_with_cleanup_steps(func, steps.as_deref_mut(), phase + 1);
+            let removed_dead = AdceSolver::new().run_with_cleanup_steps(
+                func,
+                steps.as_deref_mut(),
+                phase + 1,
+                (StepKind::MemAdce, StepKind::MemCfgCleanup),
+                false,
+            );
 
             let progress = removed_slots || removed_dead;
             changed |= progress;

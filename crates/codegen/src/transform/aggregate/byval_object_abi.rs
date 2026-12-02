@@ -13,7 +13,11 @@ use sonatina_ir::{
 };
 use sonatina_triple::Architecture;
 
-use crate::liveness::{InstLiveness, Liveness};
+use crate::{
+    liveness::{InstLiveness, Liveness},
+    object::lowering::{MachinePassKind, StepKind},
+    optim::steps::StepRecorder,
+};
 
 use super::{
     LocalObjectArgInfo, ModuleObjectFacts, ObjectEffectSummaryMap, ObjectLowerToMemory,
@@ -256,7 +260,7 @@ impl ObjectAggregateAbi {
     }
 
     pub fn run(&mut self, module: &Module) -> bool {
-        self.run_with_synthetic_out_args(module, true)
+        self.run_with_synthetic_out_args(module, true, None)
             .expect("object aggregate ABI lowering should succeed")
             .iter()
             .any(|(_, args)| !args.is_empty())
@@ -268,115 +272,147 @@ impl ObjectAggregateAbi {
     /// exposing output storage. It preserves the ABI's private-result guarantee.
     /// Recompute inferred facts afterward, then consume the guarantees during
     /// object lowering. No contract survives the signature/type cutover.
-    pub(crate) fn lower_to_memory(&mut self, module: &Module, cleanup: bool) -> Result<(), String> {
-        let outputs = self.run_with_synthetic_out_args(module, cleanup)?;
+    ///
+    /// If `recorder` records, each of the five rewrites is a pass of it,
+    /// `ObjOutParam`, `ObjByvalAbi`, `ObjAbiElide`, `ObjLoadStore` and
+    /// `ObjLower`, empty where the rewrite does not run: the analyses between
+    /// them change no function.
+    pub(crate) fn lower_to_memory(
+        &mut self,
+        module: &Module,
+        cleanup: bool,
+        mut recorder: Option<&mut StepRecorder>,
+    ) -> Result<(), String> {
+        let outputs = self.run_with_synthetic_out_args(module, cleanup, recorder.as_deref_mut())?;
         let mut facts = ModuleObjectFacts::compute(module).with_outputs(module, &outputs);
-        if cleanup {
-            module.func_store.par_for_each(|func_ref, func| {
-                ObjectLoadStore::default().run_for_func(
-                    func_ref,
-                    func,
-                    facts.local_args(),
-                    facts.effects(),
-                );
-            });
-            facts = ModuleObjectFacts::compute(module).with_outputs(module, &outputs);
-        }
-        ObjectLowerToMemory.run_with_local_object_args(module, facts.local_args());
+        let kind = (MachinePassKind::ObjLoadStore, StepKind::ObjLoadStore);
+        StepRecorder::run_module_pass(recorder.as_deref_mut(), module, kind, || {
+            if cleanup {
+                module.func_store.par_for_each(|func_ref, func| {
+                    ObjectLoadStore::default().run_for_func(
+                        func_ref,
+                        func,
+                        facts.local_args(),
+                        facts.effects(),
+                    );
+                });
+                facts = ModuleObjectFacts::compute(module).with_outputs(module, &outputs);
+            }
+        });
+        let kind = (MachinePassKind::ObjLower, StepKind::ObjLower);
+        StepRecorder::run_module_pass(recorder, module, kind, || {
+            ObjectLowerToMemory.run_with_local_object_args(module, facts.local_args());
+        });
         Ok(())
     }
 
     /// With `elide`, rewrites each call to write its outputs where the caller
-    /// stores them, which spares the copies.
+    /// stores them, which spares the copies. If `recorder` records, the
+    /// out-parameter rewrite, the by-value rewrite and the elision are its
+    /// passes `ObjOutParam`, `ObjByvalAbi` and `ObjAbiElide`.
     pub(super) fn run_with_synthetic_out_args(
         &mut self,
         module: &Module,
         elide: bool,
+        mut recorder: Option<&mut StepRecorder>,
     ) -> Result<super::LocalObjectArgMap, String> {
+        let kind = (MachinePassKind::ObjOutParam, StepKind::ObjOutParam);
         let mut synthetic_out_args =
-            super::object_abi::ObjectReturnOutParam.run_with_synthetic_out_args(module);
+            StepRecorder::run_module_pass(recorder.as_deref_mut(), module, kind, || {
+                super::object_abi::ObjectReturnOutParam.run_with_synthetic_out_args(module)
+            });
         let mut plans = self.collect_plans(module)?;
         private_abi::retain_higher_order_safe_plans(module, &mut plans);
-        if plans.is_empty() {
-            return Ok(synthetic_out_args);
-        }
 
-        let original_object_effects = compute_object_effect_summaries(module);
-        let old_sigs = private_abi::rewrite_declared_signatures(module, &plans);
-        shift_synthetic_out_args(&mut synthetic_out_args, &plans);
-        for (&func, plan) in &plans {
-            module.func_store.modify(func, |function| {
-                self.rewrite_function(function, plan, &original_object_effects);
-                function.rebuild_users();
-                synthetic_out_args
-                    .entry(func)
-                    .or_default()
-                    .extend(hidden_out_local_object_args(
-                        function,
-                        plan.hidden_out_tys.len(),
-                    ));
-            });
-        }
-
-        // Complete the signature/call cutover before any new effect inference.
-        let mut calls = FxHashMap::default();
-        for func in module.funcs() {
-            module.func_store.modify(func, |function| {
-                calls.insert(func, self.rewrite_calls(function, &plans));
-                function.rebuild_users();
-            });
-        }
-        private_abi::propagate_private_abi_types(module, &old_sigs);
-        if !elide {
-            return Ok(synthetic_out_args);
-        }
-
-        let mut object_effects = ObjectEffectSummaryMap::default();
-        let mut layout_cache = shape::AggregateLayoutCache::default();
-        for scc in object_effect_scc_order(module) {
-            if scc.is_cycle {
-                // No partially rewritten member can promise effects for another
-                // member of the same recursive group.
-                for &func in &scc.funcs {
-                    object_effects.insert(
-                        func,
-                        ObjectEffectSummary::conservative_unknown(
-                            &module.ctx,
-                            func,
-                            &mut layout_cache,
-                        ),
-                    );
-                }
-            } else {
-                update_object_effect_scc(module, &scc, &mut object_effects, &mut layout_cache);
+        let kind = (MachinePassKind::ObjByvalAbi, StepKind::ObjByvalAbi);
+        let calls = StepRecorder::run_module_pass(recorder.as_deref_mut(), module, kind, || {
+            if plans.is_empty() {
+                return None;
             }
-            for &func in &scc.funcs {
-                let mut local_args =
-                    object_locality::local_object_arg_info(module, func, &object_effects);
-                if let Some(outputs) = synthetic_out_args.get(&func) {
-                    local_args.extend(outputs.iter().map(|(&idx, &info)| (idx, info)));
-                }
+
+            let original_object_effects = compute_object_effect_summaries(module);
+            let old_sigs = private_abi::rewrite_declared_signatures(module, &plans);
+            shift_synthetic_out_args(&mut synthetic_out_args, &plans);
+            for (&func, plan) in &plans {
                 module.func_store.modify(func, |function| {
-                    for site in &calls[&func] {
-                        let callee = *function
-                            .dfg
-                            .downcast::<&control_flow::Call>(site.inst)
-                            .unwrap()
-                            .callee();
-                        let facts = self.collect_caller_elision_facts(
-                            function,
-                            plans.get(&func),
-                            &object_effects,
-                            Some(&local_args),
-                        );
-                        self.elide_call(function, site, &plans[&callee], &object_effects, &facts);
-                    }
+                    self.rewrite_function(function, plan, &original_object_effects);
+                    function.rebuild_users();
+                    synthetic_out_args.entry(func).or_default().extend(
+                        hidden_out_local_object_args(function, plan.hidden_out_tys.len()),
+                    );
                 });
             }
-            // A move or forwarded output can change a function's formal effects.
-            // Its callers see only the final body, in callee-first SCC order.
-            update_object_effect_scc(module, &scc, &mut object_effects, &mut layout_cache);
-        }
+
+            // Complete the signature/call cutover before any new effect inference.
+            let mut calls = FxHashMap::default();
+            for func in module.funcs() {
+                module.func_store.modify(func, |function| {
+                    calls.insert(func, self.rewrite_calls(function, &plans));
+                    function.rebuild_users();
+                });
+            }
+            private_abi::propagate_private_abi_types(module, &old_sigs);
+            Some(calls)
+        });
+
+        let kind = (MachinePassKind::ObjAbiElide, StepKind::ObjAbiElide);
+        StepRecorder::run_module_pass(recorder, module, kind, || {
+            let Some(calls) = calls.filter(|_| elide) else {
+                return;
+            };
+            let mut object_effects = ObjectEffectSummaryMap::default();
+            let mut layout_cache = shape::AggregateLayoutCache::default();
+            for scc in object_effect_scc_order(module) {
+                if scc.is_cycle {
+                    // No partially rewritten member can promise effects for another
+                    // member of the same recursive group.
+                    for &func in &scc.funcs {
+                        object_effects.insert(
+                            func,
+                            ObjectEffectSummary::conservative_unknown(
+                                &module.ctx,
+                                func,
+                                &mut layout_cache,
+                            ),
+                        );
+                    }
+                } else {
+                    update_object_effect_scc(module, &scc, &mut object_effects, &mut layout_cache);
+                }
+                for &func in &scc.funcs {
+                    let mut local_args =
+                        object_locality::local_object_arg_info(module, func, &object_effects);
+                    if let Some(outputs) = synthetic_out_args.get(&func) {
+                        local_args.extend(outputs.iter().map(|(&idx, &info)| (idx, info)));
+                    }
+                    module.func_store.modify(func, |function| {
+                        for site in &calls[&func] {
+                            let callee = *function
+                                .dfg
+                                .downcast::<&control_flow::Call>(site.inst)
+                                .unwrap()
+                                .callee();
+                            let facts = self.collect_caller_elision_facts(
+                                function,
+                                plans.get(&func),
+                                &object_effects,
+                                Some(&local_args),
+                            );
+                            self.elide_call(
+                                function,
+                                site,
+                                &plans[&callee],
+                                &object_effects,
+                                &facts,
+                            );
+                        }
+                    });
+                }
+                // A move or forwarded output can change a function's formal effects.
+                // Its callers see only the final body, in callee-first SCC order.
+                update_object_effect_scc(module, &scc, &mut object_effects, &mut layout_cache);
+            }
+        });
 
         Ok(synthetic_out_args)
     }
@@ -2257,7 +2293,7 @@ mod tests {
     fn run_object_aggregate_abi(module: &Module) -> crate::transform::aggregate::LocalObjectArgMap {
         let mut pass = ObjectAggregateAbi::default();
         let synthetic_out_args = pass
-            .run_with_synthetic_out_args(module, true)
+            .run_with_synthetic_out_args(module, true, None)
             .expect("object aggregate ABI lowering should succeed");
         let report = verify_module(
             module,
@@ -2820,7 +2856,7 @@ block0:
                 func.rebuild_users();
             });
             assert!(verify_module(&module, &config).is_ok());
-            abi.lower_to_memory(&module, cleanup).unwrap();
+            abi.lower_to_memory(&module, cleanup, None).unwrap();
             assert!(verify_module(&module, &config).is_ok());
             module.func_store.view(make, |func| {
                 let text = FuncWriter::new(make, func).dump_string();
@@ -3088,7 +3124,7 @@ block0:
 "#,
             );
             ObjectAggregateAbi::default()
-                .run_with_synthetic_out_args(&module, elide)
+                .run_with_synthetic_out_args(&module, elide, None)
                 .unwrap();
             verify_full(&module);
             let text = dump_func_by_name(&module, "caller");
@@ -4500,7 +4536,7 @@ block0:
         );
 
         let err = ObjectAggregateAbi::default()
-            .run_with_synthetic_out_args(&module, true)
+            .run_with_synthetic_out_args(&module, true, None)
             .expect_err("rewriting should report impossible call budget");
         assert!(
             err.contains("cannot lower impossible for EVM")

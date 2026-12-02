@@ -3,10 +3,11 @@
 //! names each instruction once and keeps the instruction of each value, the
 //! facts of a step name values of its input and hold of it, the record is the
 //! same in every compilation, and recording it changes no byte. The record of
+//! the passes of the EVM pipeline from the selection of a section's functions,
 //! the memory legalization, the last passes of the IR pipeline and the
 //! critical-edge split before machine lowering
-//! (`SectionLowering::pre_machine_steps`) is nine passes, which compose to the
-//! IR machine lowering reads.
+//! (`SectionLowering::pre_machine_steps`) is twenty-five passes, which compose
+//! to the IR machine lowering reads.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,8 +19,8 @@ use sonatina_codegen::{
     object::{
         ObjectArtifact,
         lowering::{
-            FuncSnap, GvnOperand, GvnTerm, MachinePassKind, MachineSteps, SectionLowering,
-            StepFacts, StepKind,
+            FuncSnap, GvnOperand, GvnTerm, MachinePass, MachinePassKind, MachineSteps,
+            SectionLowering, StepFacts, StepKind,
         },
     },
 };
@@ -30,9 +31,40 @@ use sonatina_ir::{
 use sonatina_parser::parse_module;
 
 /// The passes of `pre_machine_steps`, in the order they run, with the kinds of
-/// the steps each takes: one step of its own kind at most, but for the
-/// cleanup of the memory legalization.
-const PRE_PASSES: [(MachinePassKind, &[StepKind]); 9] = [
+/// the steps each takes: one step of its own kind at most, but for the cleanup
+/// of the memory legalization, and none for the two prunes.
+const PRE_PASSES: [(MachinePassKind, &[StepKind]); 25] = [
+    (
+        MachinePassKind::ConstrefSpecialize,
+        &[StepKind::ConstrefSpecialize],
+    ),
+    (MachinePassKind::ConstData, &[StepKind::ConstData]),
+    (MachinePassKind::ObjectCombine, &[StepKind::ObjectCombine]),
+    (MachinePassKind::ObjOutParam, &[StepKind::ObjOutParam]),
+    (MachinePassKind::ObjByvalAbi, &[StepKind::ObjByvalAbi]),
+    (MachinePassKind::ObjAbiElide, &[StepKind::ObjAbiElide]),
+    (MachinePassKind::ObjLoadStore, &[StepKind::ObjLoadStore]),
+    (MachinePassKind::ObjLower, &[StepKind::ObjLower]),
+    (MachinePassKind::ExpandAbi, &[StepKind::ExpandAbi]),
+    (MachinePassKind::PruneFuncs, &[]),
+    (MachinePassKind::EvmLegalize, &[StepKind::EvmLegalize]),
+    (
+        MachinePassKind::EvmLegalizeAdce,
+        &[StepKind::EvmLegalizeAdce],
+    ),
+    (
+        MachinePassKind::EvmLegalizeCfgCleanup,
+        &[StepKind::EvmLegalizeCfgCleanup],
+    ),
+    (
+        MachinePassKind::PostEvmLegalizeCfgCleanup,
+        &[StepKind::PostEvmLegalizeCfgCleanup],
+    ),
+    (
+        MachinePassKind::AggregateCleanup,
+        &[StepKind::AggregateCleanup],
+    ),
+    (MachinePassKind::PostValidatePrune, &[]),
     (
         MachinePassKind::LegalizeEdgeSplit,
         &[StepKind::LegalizeEdgeSplit],
@@ -56,6 +88,20 @@ const PRE_PASSES: [(MachinePassKind, &[StepKind]); 9] = [
     (MachinePassKind::UnitErasure, &[StepKind::UnitErasure]),
     (MachinePassKind::EdgeSplit, &[StepKind::EdgeSplit]),
 ];
+
+/// The passes that read the function behavior of the module.
+fn reads_behavior(kind: MachinePassKind) -> bool {
+    matches!(
+        kind,
+        MachinePassKind::CfgCleanup
+            | MachinePassKind::ScalarCanonicalize
+            | MachinePassKind::Sccp
+            | MachinePassKind::Gvn
+            | MachinePassKind::Adce
+            | MachinePassKind::EvmLegalizeCfgCleanup
+            | MachinePassKind::PostEvmLegalizeCfgCleanup
+    )
+}
 
 fn compile(source: &str, opt: OptLevel, record: bool) -> Option<Vec<ObjectArtifact>> {
     EvmCompile::new(parse_module(source).expect("fixture parses").module)
@@ -454,10 +500,13 @@ fn check_demanded(name: &str, function: &Function, demanded: &BTreeMap<ValueId, 
     }
 }
 
-/// Composing `lowered` with `steps` gives the functions of the module text
-/// `ir`, every snapshot passes `check_snap`, the facts of each step pass
-/// `check_facts`, and the passes that read function behavior list it for
-/// every function of the section.
+/// Composing `lowered` with `steps`, the functions the passes drop and add
+/// and their steps, gives the functions of the module text `ir`, and the
+/// declarations of the record, changed by the passes that say so, are what
+/// `ir` begins with. Every snapshot passes `check_snap`, the facts of each
+/// step pass `check_facts`, and the passes that read function behavior list it
+/// for every function of the section. A record without declarations has
+/// passes that drop and add no function.
 fn check_steps(steps: &MachineSteps, ir: &str) {
     let mut current: BTreeMap<_, _> = steps
         .lowered
@@ -469,19 +518,32 @@ fn check_steps(steps: &MachineSteps, ir: &str) {
         check_snap(snap, defs.entry(snap.func.as_str()).or_default());
     }
     let machine = func_texts(ir);
+    let mut decls = steps.decls.as_deref();
+    if let Some(decls) = decls {
+        assert!(decls.starts_with("target = "), "{decls}");
+    }
     for pass in &steps.passes {
-        let reads_behavior = matches!(
-            pass.kind,
-            MachinePassKind::CfgCleanup
-                | MachinePassKind::ScalarCanonicalize
-                | MachinePassKind::Sccp
-                | MachinePassKind::Gvn
-                | MachinePassKind::Adce
-        );
         assert_eq!(
             pass.func_behavior.is_some(),
-            reads_behavior,
+            reads_behavior(pass.kind),
             "{:?}",
+            pass.kind
+        );
+        match (&pass.decls, decls) {
+            (Some(new), Some(old)) => {
+                assert_ne!(
+                    new, old,
+                    "{:?}: the declarations are listed unchanged",
+                    pass.kind
+                );
+                decls = Some(new);
+            }
+            (None, _) => {}
+            (Some(_), None) => panic!("{:?}: declarations in a record without", pass.kind),
+        }
+        assert!(
+            steps.decls.is_some() || (pass.added.is_empty() && pass.removed.is_empty()),
+            "{:?}: the functions of a record without declarations change",
             pass.kind
         );
         if let Some(summaries) = &pass.func_behavior {
@@ -496,6 +558,13 @@ fn check_steps(steps: &MachineSteps, ir: &str) {
                     .all(|summary| !(summary.noreturn && summary.will_return))
             );
         }
+        for name in &pass.removed {
+            assert!(
+                current.remove(name.as_str()).is_some(),
+                "{:?}: drops {name}, which the section has not",
+                pass.kind
+            );
+        }
         for step in &pass.steps {
             assert!(!step.funcs.is_empty(), "{:?}: an empty step", pass.kind);
             for func in &step.funcs {
@@ -507,11 +576,28 @@ fn check_steps(steps: &MachineSteps, ir: &str) {
                     "{name}: {:?} lists it unchanged",
                     step.kind
                 );
-                check_facts(input, &func.out, &func.facts, ir, &machine[name]);
+                // A function a later pass drops is not in `ir`.
+                let last = machine.get(name).map_or("", String::as_str);
+                check_facts(input, &func.out, &func.facts, ir, last);
                 *input = &func.out;
                 check_snap(&func.out, defs.get_mut(name).unwrap());
             }
         }
+        for snap in &pass.added {
+            check_snap(snap, defs.entry(snap.func.as_str()).or_default());
+            assert!(
+                current.insert(snap.func.as_str(), snap).is_none(),
+                "{:?}: adds {}, which the section has",
+                pass.kind,
+                snap.func
+            );
+        }
+    }
+    if let Some(decls) = decls {
+        assert!(
+            ir.starts_with(decls),
+            "the declarations of the steps: {decls}"
+        );
     }
     assert_eq!(
         current.keys().collect::<Vec<_>>(),
@@ -542,14 +628,17 @@ fn step_records(artifacts: &[ObjectArtifact]) -> Vec<(&MachineSteps, &MachineSte
 fn check_lowering(lowering: &SectionLowering) {
     check_steps(&lowering.machine_steps, &lowering.machine_ir);
     check_steps(&lowering.pre_machine_steps, &lowering.source_ir);
+    assert!(lowering.machine_steps.decls.is_none());
+    assert!(lowering.pre_machine_steps.decls.is_some());
     let passes = &lowering.pre_machine_steps.passes;
     assert_eq!(
         passes.iter().map(|pass| pass.kind).collect::<Vec<_>>(),
         PRE_PASSES.map(|(pass, _)| pass)
     );
     for (pass, (_, kinds)) in passes.iter().zip(PRE_PASSES) {
-        assert!(pass.func_behavior.is_none());
         assert!(pass.steps.len() <= 1 || kinds.len() > 1);
+        assert!(!kinds.is_empty() || pass.steps.is_empty());
+        assert!(!kinds.is_empty() || pass.added.is_empty());
         for step in &pass.steps {
             assert!(kinds.contains(&step.kind), "{:?}", pass.kind);
             assert!(
@@ -559,7 +648,7 @@ fn check_lowering(lowering: &SectionLowering) {
             );
         }
     }
-    let only_pre = &PRE_PASSES[..8];
+    let only_pre = &PRE_PASSES[..PRE_PASSES.len() - 1];
     for pass in &lowering.machine_steps.passes {
         assert!(!only_pre.iter().any(|&(kind, _)| kind == pass.kind));
         for step in &pass.steps {
@@ -601,24 +690,44 @@ fn machine_steps_compose_to_the_machine_ir(fixture: Fixture<&str>) {
 /// The lowering of the one section of `source`, compiled with the record, whose
 /// bytes are those of the compilation without it.
 fn recorded_lowering(source: &str, opt: OptLevel) -> SectionLowering {
-    let plain = compile(source, opt, false).expect("fixture compiles");
-    let recorded = compile(source, opt, true).expect("fixture compiles");
-    let section = recorded[0].sections.values().next().unwrap();
-    assert_eq!(
-        plain[0].sections.values().next().unwrap().bytes,
-        section.bytes,
-        "{opt:?}"
-    );
-    let lowering = section.lowering.clone().unwrap();
-    check_lowering(&lowering);
+    let (_, lowering) = recorded_lowerings(source, opt).remove(0);
     lowering
 }
 
-/// The functions each pass of `pre_machine_steps` lists.
-fn pre_changes(lowering: &SectionLowering) -> Vec<(MachinePassKind, Vec<&str>)> {
-    lowering
-        .pre_machine_steps
-        .passes
+/// The lowering of the section `name` of `source`, as `recorded_lowering`.
+fn recorded_section(source: &str, opt: OptLevel, name: &str) -> SectionLowering {
+    recorded_lowerings(source, opt)
+        .into_iter()
+        .find(|(section, _)| section == name)
+        .unwrap()
+        .1
+}
+
+/// The lowering of each section of `source`, by name, as `recorded_lowering`.
+fn recorded_lowerings(source: &str, opt: OptLevel) -> Vec<(String, SectionLowering)> {
+    let plain = compile(source, opt, false).expect("fixture compiles");
+    let recorded = compile(source, opt, true).expect("fixture compiles");
+    recorded[0]
+        .sections
+        .iter()
+        .map(|(name, section)| {
+            assert_eq!(plain[0].sections[name].bytes, section.bytes, "{opt:?}");
+            let lowering = section.lowering.clone().unwrap();
+            check_lowering(&lowering);
+            (name.0.to_string(), lowering)
+        })
+        .collect()
+}
+
+/// The passes of `pre_machine_steps` before the memory legalization.
+const EARLY: usize = 16;
+
+/// The functions each pass of `pre_machine_steps` in `which` lists.
+fn changes(
+    lowering: &SectionLowering,
+    which: std::ops::Range<usize>,
+) -> Vec<(MachinePassKind, Vec<&str>)> {
+    lowering.pre_machine_steps.passes[which]
         .iter()
         .map(|pass| {
             let funcs = pass.steps.iter().flat_map(|step| &step.funcs);
@@ -630,17 +739,48 @@ fn pre_changes(lowering: &SectionLowering) -> Vec<(MachinePassKind, Vec<&str>)> 
         .collect()
 }
 
-/// `pre_changes` of a lowering in which each of `passes` lists its functions,
-/// and no other pass lists any, with a function once for each step it is in.
-fn changes_of<'a>(
+/// The functions each pass of `pre_machine_steps` from the memory legalization
+/// on lists.
+fn pre_changes(lowering: &SectionLowering) -> Vec<(MachinePassKind, Vec<&str>)> {
+    changes(lowering, EARLY..PRE_PASSES.len())
+}
+
+/// The functions each pass of `pre_machine_steps` before the memory
+/// legalization lists.
+fn early_changes(lowering: &SectionLowering) -> Vec<(MachinePassKind, Vec<&str>)> {
+    changes(lowering, 0..EARLY)
+}
+
+/// `changes` of the passes in `which` of a lowering in which each of `passes`
+/// lists its functions, and no other pass lists any, with a function once for
+/// each step it is in.
+fn changes_in<'a>(
+    which: std::ops::Range<usize>,
     passes: &[(MachinePassKind, &[&'a str])],
 ) -> Vec<(MachinePassKind, Vec<&'a str>)> {
-    PRE_PASSES
-        .map(|(kind, _)| {
+    PRE_PASSES[which]
+        .iter()
+        .map(|&(kind, _)| {
             let funcs = passes.iter().find(|&&(pass, _)| pass == kind);
             (kind, funcs.map_or(Vec::new(), |&(_, funcs)| funcs.to_vec()))
         })
-        .to_vec()
+        .collect()
+}
+
+/// `pre_changes` of a lowering in which each of `passes` lists its functions,
+/// and no other pass lists any.
+fn changes_of<'a>(
+    passes: &[(MachinePassKind, &[&'a str])],
+) -> Vec<(MachinePassKind, Vec<&'a str>)> {
+    changes_in(EARLY..PRE_PASSES.len(), passes)
+}
+
+/// `early_changes` of a lowering in which each of `passes` lists its functions,
+/// and no other pass lists any.
+fn early_changes_of<'a>(
+    passes: &[(MachinePassKind, &[&'a str])],
+) -> Vec<(MachinePassKind, Vec<&'a str>)> {
+    changes_in(0..EARLY, passes)
 }
 
 /// `pre_changes` of a lowering in which only `pass` lists some functions.
@@ -683,28 +823,43 @@ fn step_text<'a>(lowering: &'a SectionLowering, kind: StepKind, func: &str) -> &
         .unwrap()
 }
 
-/// The text of `func` in `lowered`, just before the memory legalization.
-fn lowered_text<'a>(lowering: &'a SectionLowering, func: &str) -> &'a str {
-    let lowered = &lowering.pre_machine_steps.lowered;
-    &lowered.iter().find(|snap| snap.func == func).unwrap().text
+/// The text of `func` just before `pass` of `pre_machine_steps`: as `lowered`
+/// has it, or the last step before the pass left it.
+fn text_before<'a>(lowering: &'a SectionLowering, pass: MachinePassKind, func: &str) -> &'a str {
+    let steps = &lowering.pre_machine_steps;
+    let mut text = steps
+        .lowered
+        .iter()
+        .chain(steps.passes.iter().flat_map(|pass| &pass.added))
+        .find(|snap| snap.func == func)
+        .map(|snap| snap.text.as_str());
+    for p in &steps.passes {
+        if p.kind == pass {
+            return text.unwrap();
+        }
+        let mut outs = p.steps.iter().flat_map(|step| &step.funcs);
+        if let Some(out) = outs.find(|step| step.out.func == func) {
+            text = Some(&out.out.text);
+        }
+    }
+    unreachable!("{pass:?} is a pass of the record")
 }
 
 /// The text of `func` just before `pass` of `pre_machine_steps` and after it,
-/// where no other pass lists `func`.
+/// where the pass lists `func`.
 fn pass_texts<'a>(
     lowering: &'a SectionLowering,
     pass: MachinePassKind,
     func: &str,
 ) -> (&'a str, &'a str) {
     let steps = &lowering.pre_machine_steps;
-    let before = steps.lowered.iter().find(|snap| snap.func == func).unwrap();
-    let pass = steps.passes.iter().find(|p| p.kind == pass).unwrap();
-    let after = pass.steps[0]
+    let recorded = steps.passes.iter().find(|p| p.kind == pass).unwrap();
+    let after = recorded.steps[0]
         .funcs
         .iter()
         .find(|step| step.out.func == func)
         .unwrap();
-    (&before.text, &after.out.text)
+    (text_before(lowering, pass, func), &after.out.text)
 }
 
 /// The edge `block0 -> block2` of `%f` is critical, so the split before
@@ -1054,7 +1209,7 @@ object @Edge {
             (MachinePassKind::MemCleanup, &["entry", "entry"]),
         ])
     );
-    let before = lowered_text(&lowering, "entry");
+    let before = text_before(&lowering, MachinePassKind::LegalizeEdgeSplit, "entry");
     let split = step_text(&lowering, StepKind::LegalizeEdgeSplit, "entry");
     let blocks = |text: &str| text.matches("\n    block").count();
     assert_eq!(blocks(before), 4, "{before}");
@@ -1102,7 +1257,7 @@ object @Mload {
             only_changes(MachinePassKind::MemLegalize, &["entry"]),
             "{opt:?}"
         );
-        let before = lowered_text(&lowering, "entry");
+        let before = text_before(&lowering, MachinePassKind::MemLegalize, "entry");
         let after = step_text(&lowering, StepKind::MemLegalize, "entry");
         assert!(before.contains(".@pair = mload "), "{opt:?}: {before}");
         assert!(before.contains("= extract_value "), "{opt:?}: {before}");
@@ -1414,6 +1569,456 @@ object @Round {
     assert_eq!(blocks(cleaned), blocks(tidied) + 1, "{tidied}");
 }
 
+/// The source of the fixture `name` of the EVM test files.
+fn fixture(name: &str) -> String {
+    let path = format!("{}/test_files/evm/{name}.sntn", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read_to_string(path).unwrap()
+}
+
+/// The lowering of `source` at `opt`, in which the passes before the memory
+/// legalization list exactly the functions of `passes`.
+fn early_lowering(
+    source: &str,
+    opt: OptLevel,
+    passes: &[(MachinePassKind, &[&str])],
+) -> SectionLowering {
+    let lowering = recorded_lowering(source, opt);
+    assert_eq!(
+        early_changes(&lowering),
+        early_changes_of(passes),
+        "{opt:?}"
+    );
+    lowering
+}
+
+/// The pass `kind` of `pre_machine_steps`.
+fn pass_of(lowering: &SectionLowering, kind: MachinePassKind) -> &MachinePass {
+    let passes = &lowering.pre_machine_steps.passes;
+    passes.iter().find(|pass| pass.kind == kind).unwrap()
+}
+
+/// `%load` takes a constant reference that `%entry` passes, so the
+/// specialization clones it where the optimizer runs, and leaves `%load` for
+/// the clone: the pass adds and drops a function. The constant data moves into
+/// the code, which adds a global to the declarations.
+#[test]
+fn pre_machine_steps_list_the_constref_specialize() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+
+global private const [i256; 4] $sevens = [7, 7, 7, 7];
+
+func public %entry() {
+    block0:
+        v0.i256 = evm_calldata_load 0.i32;
+        v1.constref<[i256; 4]> = const.ref $sevens;
+        v2.i256 = call %load v1 v0;
+        mstore 0.i32 v2 i256;
+        evm_return 0.i8 32.i8;
+}
+
+func inline(never) private %load(v0.constref<[i256; 4]>, v1.i256) -> i256 {
+    block0:
+        v2.constref<i256> = const.index v0 v1;
+        v3.i256 = const.load v2;
+        return v3;
+}
+
+object @Contract {
+  section runtime {
+    entry %entry;
+  }
+}
+"#;
+    let lowering = early_lowering(
+        source,
+        OptLevel::O0,
+        &[
+            (MachinePassKind::ConstData, &["entry", "load"]),
+            (MachinePassKind::EvmLegalize, &["entry"]),
+        ],
+    );
+    assert!(
+        pass_of(&lowering, MachinePassKind::ConstrefSpecialize)
+            .added
+            .is_empty()
+    );
+    let start = lowering.pre_machine_steps.decls.as_deref().unwrap();
+    let decls = pass_of(&lowering, MachinePassKind::ConstData)
+        .decls
+        .as_deref();
+    assert!(!start.contains("sonatina_const_words"), "{start}");
+    assert!(decls.unwrap().contains("sonatina_const_words"), "{decls:?}");
+    for opt in [OptLevel::O1, OptLevel::Os, OptLevel::O2] {
+        let lowering = early_lowering(
+            source,
+            opt,
+            &[
+                (MachinePassKind::ConstrefSpecialize, &["entry"]),
+                (MachinePassKind::EvmLegalize, &["entry"]),
+                (
+                    MachinePassKind::AggregateCleanup,
+                    &["entry", "load__constref_a0_g0"],
+                ),
+            ],
+        );
+        let pass = pass_of(&lowering, MachinePassKind::ConstrefSpecialize);
+        let added: Vec<_> = pass.added.iter().map(|snap| snap.func.as_str()).collect();
+        assert_eq!(added, ["load__constref_a0_g0"], "{opt:?}");
+        assert_eq!(pass.removed, ["load"], "{opt:?}");
+        assert!(pass.decls.is_none(), "{opt:?}");
+        assert!(pass.added[0].text.contains("%load__constref_a0_g0("));
+    }
+}
+
+/// The constant data of a loaded array is a global of the section's code.
+#[test]
+fn pre_machine_steps_list_the_const_data() {
+    let source = fixture("const_array_dynamic_dense_load");
+    let lowering = early_lowering(
+        &source,
+        OptLevel::O0,
+        &[
+            (MachinePassKind::ConstData, &["load_dense"]),
+            (MachinePassKind::EvmLegalize, &["entry"]),
+        ],
+    );
+    let decls = pass_of(&lowering, MachinePassKind::ConstData)
+        .decls
+        .as_deref();
+    assert!(decls.unwrap().contains("global private const"), "{decls:?}");
+    for opt in [OptLevel::O1, OptLevel::Os, OptLevel::O2] {
+        early_lowering(
+            &source,
+            opt,
+            &[
+                (MachinePassKind::ConstData, &["entry"]),
+                (MachinePassKind::EvmLegalize, &["entry"]),
+                (MachinePassKind::AggregateCleanup, &["entry"]),
+            ],
+        );
+    }
+}
+
+/// `%choose_pair` returns an object reference, which becomes an out parameter.
+#[test]
+fn pre_machine_steps_list_the_obj_out_param() {
+    let source = fixture("fresh_equivalent_out_param_scalarizes");
+    early_lowering(
+        &source,
+        OptLevel::O0,
+        &[
+            (MachinePassKind::ObjOutParam, &["choose_pair", "entry"]),
+            (MachinePassKind::ObjLower, &["choose_pair", "entry"]),
+            (MachinePassKind::EvmLegalize, &["entry", "choose_pair"]),
+            (MachinePassKind::EvmLegalizeAdce, &["choose_pair"]),
+        ],
+    );
+}
+
+/// `%mk` returns an aggregate of five words and `%pass` takes and returns
+/// one, which become objects. Where the optimizer runs, `%entry` has the
+/// result of `%mk` written where `%pass` reads it.
+#[test]
+fn pre_machine_steps_list_the_obj_byval_abi() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+
+type @big = {i256, i256, i256, i256, i256};
+
+func public %entry() {
+    block0:
+        v0.i256 = evm_calldata_load 0.i32;
+        v1.@big = call %mk v0;
+        v2.@big = call %pass v1;
+        v3.i256 = extract_value v2 3.i8;
+        mstore 0.i32 v3 i256;
+        evm_return 0.i8 32.i8;
+}
+
+func inline(never) private %mk(v0.i256) -> @big {
+    block0:
+        v1.@big = agg.make @big v0 1.i256 v0 2.i256 v0;
+        return v1;
+}
+
+func inline(never) private %pass(v0.@big) -> @big {
+    block0:
+        v1.i256 = extract_value v0 0.i8;
+        v2.@big = insert_value v0 3.i8 v1;
+        return v2;
+}
+
+object @Contract {
+  section runtime {
+    entry %entry;
+  }
+}
+"#;
+    let byval = (MachinePassKind::ObjByvalAbi, &["entry", "mk", "pass"][..]);
+    let lower = (MachinePassKind::ObjLower, &["entry", "mk", "pass"][..]);
+    let legalize = (MachinePassKind::EvmLegalize, &["entry", "pass"][..]);
+    early_lowering(source, OptLevel::O0, &[byval, lower, legalize]);
+    for opt in [OptLevel::O1, OptLevel::Os, OptLevel::O2] {
+        early_lowering(
+            source,
+            opt,
+            &[
+                byval,
+                (MachinePassKind::ObjAbiElide, &["entry"]),
+                lower,
+                legalize,
+                (MachinePassKind::EvmLegalizeAdce, &["entry"]),
+            ],
+        );
+    }
+}
+
+/// The object cleanup of the pipeline finds a copy to forward in the runtime
+/// section of this large fixture, where the optimizer runs.
+#[test]
+fn pre_machine_steps_list_the_obj_load_store() {
+    let source = fixture("fe_poseidon_bench_full_opt2");
+    let lowering = recorded_section(&source, OptLevel::O1, "runtime");
+    let steps = pass_steps(&lowering, MachinePassKind::ObjLoadStore);
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].0, StepKind::ObjLoadStore);
+    assert_eq!(steps[0].1.len(), 1);
+}
+
+/// Objects and enums become memory and the types that name them change.
+#[test]
+fn pre_machine_steps_list_the_obj_lower() {
+    let source = fixture("tuple_enum_field_from_pair_regression");
+    let lowering = early_lowering(
+        &source,
+        OptLevel::O0,
+        &[
+            (MachinePassKind::ObjLower, &["pair", "code", "run"]),
+            (MachinePassKind::ExpandAbi, &["pair", "code", "run"]),
+            (
+                MachinePassKind::EvmLegalize,
+                &["entry", "run", "pair", "code"],
+            ),
+        ],
+    );
+    for kind in [MachinePassKind::ObjLower, MachinePassKind::EvmLegalize] {
+        assert!(pass_of(&lowering, kind).decls.is_some(), "{kind:?}");
+    }
+    let start = lowering.pre_machine_steps.decls.as_deref().unwrap();
+    assert!(start.contains("enum "), "{start}");
+    for opt in [OptLevel::O1, OptLevel::Os, OptLevel::O2] {
+        early_lowering(
+            &source,
+            opt,
+            &[
+                (MachinePassKind::ObjLower, &["entry"]),
+                (MachinePassKind::EvmLegalize, &["entry"]),
+                (MachinePassKind::AggregateCleanup, &["entry"]),
+            ],
+        );
+    }
+}
+
+/// The aggregate arguments and results of the private functions become
+/// their words.
+#[test]
+fn pre_machine_steps_list_the_expand_abi() {
+    let source = fixture("undef_unit_operands");
+    early_lowering(
+        &source,
+        OptLevel::O0,
+        &[
+            (MachinePassKind::ExpandAbi, &["second", "forward", "entry"]),
+            (MachinePassKind::EvmLegalize, &["entry"]),
+        ],
+    );
+}
+
+/// The legalization widens the narrow integers of `%entry`.
+#[test]
+fn pre_machine_steps_list_the_evm_legalize() {
+    let source = fixture("word_byte_trunc");
+    let lowering = early_lowering(
+        &source,
+        OptLevel::O0,
+        &[(MachinePassKind::EvmLegalize, &["entry"])],
+    );
+    let (before, after) = pass_texts(&lowering, MachinePassKind::EvmLegalize, "entry");
+    assert!(before.contains(".i8 = trunc "), "{before}");
+    assert!(!after.contains(".i8"), "{after}");
+    for opt in [OptLevel::O1, OptLevel::Os, OptLevel::O2] {
+        early_lowering(
+            &source,
+            opt,
+            &[
+                (MachinePassKind::EvmLegalize, &["entry"]),
+                (MachinePassKind::AggregateCleanup, &["entry"]),
+            ],
+        );
+    }
+}
+
+/// An aggregate that only the legalization leaves unused is removed by its
+/// dead code elimination.
+#[test]
+fn pre_machine_steps_list_the_evm_legalize_adce() {
+    let source = fixture("aggregate_loop_carried_pair_insert_regression");
+    let lowering = early_lowering(
+        &source,
+        OptLevel::O0,
+        &[
+            (MachinePassKind::EvmLegalize, &["entry"]),
+            (MachinePassKind::EvmLegalizeAdce, &["entry"]),
+        ],
+    );
+    let (before, after) = pass_texts(&lowering, MachinePassKind::EvmLegalizeAdce, "entry");
+    assert!(after.len() < before.len(), "{before}{after}");
+}
+
+/// The cleanup after the dead code elimination of the legalization merges the
+/// blocks of `%prefer_backedge_layout`, and reads the behavior of the module.
+#[test]
+fn pre_machine_steps_list_the_evm_legalize_cfg_cleanup() {
+    let source = fixture("backedge_prefer");
+    let lowering = early_lowering(
+        &source,
+        OptLevel::O0,
+        &[
+            (
+                MachinePassKind::EvmLegalize,
+                &["entry", "prefer_backedge_layout"],
+            ),
+            (
+                MachinePassKind::EvmLegalizeAdce,
+                &["prefer_backedge_layout"],
+            ),
+            (
+                MachinePassKind::EvmLegalizeCfgCleanup,
+                &["prefer_backedge_layout"],
+            ),
+        ],
+    );
+    let behavior = pass_of(&lowering, MachinePassKind::EvmLegalizeCfgCleanup)
+        .func_behavior
+        .as_ref()
+        .unwrap();
+    assert_eq!(behavior.len(), 2);
+    let (before, after) = pass_texts(
+        &lowering,
+        MachinePassKind::EvmLegalizeCfgCleanup,
+        "prefer_backedge_layout",
+    );
+    assert!(
+        after.matches("\n    block").count() < before.matches("\n    block").count(),
+        "{before}{after}"
+    );
+}
+
+/// `%emit` never returns, so the cleanup after the legalization trims what
+/// follows its call, which only `-O0` runs.
+#[test]
+fn pre_machine_steps_list_the_post_evm_legalize_cfg_cleanup() {
+    let source = fixture("transient_malloc_halting_raw_alloc");
+    let lowering = early_lowering(
+        &source,
+        OptLevel::O0,
+        &[
+            (MachinePassKind::EvmLegalize, &["entry", "emit"]),
+            (MachinePassKind::PostEvmLegalizeCfgCleanup, &["entry"]),
+        ],
+    );
+    let behavior = pass_of(&lowering, MachinePassKind::PostEvmLegalizeCfgCleanup)
+        .func_behavior
+        .as_ref()
+        .unwrap();
+    let emit = behavior
+        .iter()
+        .find(|summary| summary.func == "emit")
+        .unwrap();
+    assert!(emit.noreturn);
+    let (before, after) = pass_texts(
+        &lowering,
+        MachinePassKind::PostEvmLegalizeCfgCleanup,
+        "entry",
+    );
+    assert!(!before.contains("unreachable"), "{before}");
+    assert!(after.contains("unreachable"), "{after}");
+    for opt in [OptLevel::O1, OptLevel::Os, OptLevel::O2] {
+        let lowering = recorded_lowering(&source, opt);
+        let pass = pass_of(&lowering, MachinePassKind::PostEvmLegalizeCfgCleanup);
+        assert!(pass.steps.is_empty(), "{opt:?}");
+    }
+}
+
+/// The optimizing levels clean up the aggregates after the legalization.
+#[test]
+fn pre_machine_steps_list_the_aggregate_cleanup() {
+    let source = fixture("word_byte_trunc");
+    for opt in [OptLevel::O1, OptLevel::Os, OptLevel::O2] {
+        let lowering = recorded_lowering(&source, opt);
+        assert_eq!(
+            pass_steps(&lowering, MachinePassKind::AggregateCleanup),
+            [(StepKind::AggregateCleanup, vec!["entry"])],
+            "{opt:?}"
+        );
+    }
+    let lowering = recorded_lowering(&source, OptLevel::O0);
+    let pass = pass_of(&lowering, MachinePassKind::AggregateCleanup);
+    assert!(pass.steps.is_empty());
+}
+
+/// `%abort` never returns, so the cleanup after the legalization drops the
+/// call to `%other` that follows it, which leaves `%other` unreachable: the
+/// prune before the validation drops it.
+#[test]
+fn pre_machine_steps_list_the_post_validate_prune() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+
+func public %entry() {
+    block0:
+        call %abort;
+        call %other;
+        evm_return 0.i8 0.i8;
+}
+
+func private %abort() {
+    block0:
+        evm_revert 0.i8 0.i8;
+}
+
+func private %other() {
+    block0:
+        mstore 0.i32 1.i256 i256;
+        return;
+}
+
+object @Contract {
+  section runtime {
+    entry %entry;
+  }
+}
+"#;
+    let lowering = early_lowering(
+        source,
+        OptLevel::O0,
+        &[
+            (MachinePassKind::EvmLegalize, &["entry", "abort", "other"]),
+            (MachinePassKind::PostEvmLegalizeCfgCleanup, &["entry"]),
+        ],
+    );
+    let prune = pass_of(&lowering, MachinePassKind::PostValidatePrune);
+    assert_eq!(prune.removed, ["other"]);
+    assert!(prune.steps.is_empty() && prune.added.is_empty() && prune.decls.is_none());
+    let passes = &lowering.pre_machine_steps.passes;
+    assert!(
+        passes
+            .iter()
+            .all(|pass| pass.removed.is_empty() || pass.kind == prune.kind)
+    );
+}
+
 /// `%entry` sums a local array in a loop, whose strength reduction is in the
 /// raw memory cleanup, so only it lists `%entry` where it runs, and not at
 /// O0, where the cleanup is skipped. The split at the pipeline's end lists
@@ -1473,7 +2078,7 @@ object @RawLoop {
             ]),
             "{opt:?}"
         );
-        let before = lowered_text(&lowering, "entry");
+        let before = text_before(&lowering, MachinePassKind::RawMemoryCleanup, "entry");
         let after = step_text(&lowering, StepKind::RawMemoryCleanup, "entry");
         assert_eq!(before.matches("= phi ").count(), 2, "{opt:?}: {before}");
         assert_eq!(after.matches("= phi ").count(), 3, "{opt:?}: {after}");

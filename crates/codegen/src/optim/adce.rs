@@ -98,29 +98,29 @@ impl AdceSolver {
         changed || cleaned_cfg
     }
 
-    /// `run`, reporting to `steps` the function as `MemAdce` in phase
+    /// `run`, reporting to `steps` the function as `kinds.0` in phase
     /// `first_phase` once all rounds of dead code elimination are done, and as
-    /// `MemCfgCleanup` in the next once the cleanup has run: the record of the
-    /// memory legalization, which has no facts and takes the rounds as one step.
+    /// `kinds.1` in the next once the cleanup has run: the record of a
+    /// legalization, which has no facts and takes the rounds as one step. With
+    /// `split_pass` the cleanup is the next pass of the log.
     pub(crate) fn run_with_cleanup_steps(
         &mut self,
         func: &mut Function,
         mut steps: Option<&mut StepLog>,
         first_phase: usize,
+        kinds: (StepKind, StepKind),
+        split_pass: bool,
     ) -> bool {
         let mut changed = false;
         while self.run_dce(func, false).0 {
             changed = true;
         }
-        StepLog::step(&mut steps, first_phase, StepKind::MemAdce, func, None);
+        StepLog::step(&mut steps, first_phase, kinds.0, func, None);
+        if split_pass {
+            StepLog::next_pass(&mut steps);
+        }
         let cleaned_cfg = CfgCleanup::new().run(func);
-        StepLog::step(
-            &mut steps,
-            first_phase + 1,
-            StepKind::MemCfgCleanup,
-            func,
-            None,
-        );
+        StepLog::step(&mut steps, first_phase + 1, kinds.1, func, None);
         changed || cleaned_cfg
     }
 

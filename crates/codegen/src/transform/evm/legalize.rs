@@ -31,7 +31,14 @@ use sonatina_ir::{
 use sonatina_triple::Architecture;
 
 use super::{const_data::emit_const_load_from_addr, scalar_words::legalize_evm_scalar_immediate};
-use crate::{optim::adce::AdceSolver, transform::aggregate::shape::is_supported_aggregate_ty};
+use crate::{
+    object::lowering::{MachinePassKind, StepKind},
+    optim::{
+        adce::AdceSolver,
+        steps::{StepLog, StepRecorder},
+    },
+    transform::aggregate::shape::is_supported_aggregate_ty,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScalarWidth {
@@ -484,11 +491,31 @@ pub fn erase_unit_values(func: &mut Function) {
     func.erase_insts(&insts);
 }
 
-pub(crate) fn legalize_evm_section(module: &Module, funcs: &[FuncRef]) {
+/// Legalizes the functions `funcs` of `module`. The rewrite, the dead code
+/// removal and the cleanup after it, which it runs on one function after
+/// another, are recorded, if `recorder` records, as if each pass ran on all of
+/// them in turn: the passes of a function read no other function, only the
+/// types its own values have, which the rewrite legalizes on first use, so the
+/// declarations after all of them are those the passes leave.
+pub(crate) fn legalize_evm_section(
+    module: &Module,
+    funcs: &[FuncRef],
+    mut recorder: Option<&mut StepRecorder>,
+) {
     assert!(
         matches!(module.ctx.triple.architecture, Architecture::Evm),
         "EVM legalization requires an EVM module"
     );
+    let mut logs = recorder.as_deref_mut().map(|recorder| {
+        recorder.begin_passes(
+            module,
+            &[
+                MachinePassKind::EvmLegalize,
+                MachinePassKind::EvmLegalizeAdce,
+                MachinePassKind::EvmLegalizeCfgCleanup,
+            ],
+        )
+    });
     let mut types = TypeLegalizer::default();
 
     for &func in funcs {
@@ -519,11 +546,16 @@ pub(crate) fn legalize_evm_section(module: &Module, funcs: &[FuncRef]) {
             ));
     }
 
-    for &func in funcs {
+    for (i, &func) in funcs.iter().enumerate() {
+        let log = logs.as_mut().map(|logs| &mut logs[i]);
+        debug_assert!(log.as_ref().is_none_or(|log| log.snap.func_ref == func));
         module.func_store.modify(func, |function| {
             let mut legalizer = FunctionLegalizer::new(function, &module.ctx, &mut types);
-            legalizer.run();
+            legalizer.run(log);
         });
+    }
+    if let (Some(recorder), Some(logs)) = (recorder, logs) {
+        recorder.end_passes(module, logs);
     }
 }
 
@@ -562,11 +594,19 @@ impl<'a> FunctionLegalizer<'a> {
         }
     }
 
-    fn run(&mut self) {
+    fn run(&mut self, mut steps: Option<&mut StepLog>) {
         self.legalize_value_types();
         self.legalize_instructions();
         self.func.rebuild_users();
-        AdceSolver::new().run(self.func);
+        StepLog::step(&mut steps, 0, StepKind::EvmLegalize, self.func, None);
+        StepLog::next_pass(&mut steps);
+        AdceSolver::new().run_with_cleanup_steps(
+            self.func,
+            steps,
+            0,
+            (StepKind::EvmLegalizeAdce, StepKind::EvmLegalizeCfgCleanup),
+            true,
+        );
     }
 
     fn legalize_value_types(&mut self) {
@@ -3198,7 +3238,7 @@ mod tests {
     fn legalize_and_dump(src: &str, name: &str) -> String {
         let parsed = parse(src);
         let funcs = parsed.module.funcs();
-        legalize_evm_section(&parsed.module, &funcs);
+        legalize_evm_section(&parsed.module, &funcs, None);
 
         let func_ref = find_func(&parsed, name);
         parsed

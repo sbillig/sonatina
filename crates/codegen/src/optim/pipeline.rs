@@ -1011,7 +1011,7 @@ fn run_module_pass(
                     log
                 },
             );
-            recorder.end_passes(logs);
+            recorder.end_passes(module, logs);
         }
         (Some(funcs), None) => {
             sonatina_ir::parallel::for_each(&module.func_store, funcs, |&func_ref| {
