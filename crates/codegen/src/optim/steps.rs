@@ -178,8 +178,19 @@ impl StepRecorder {
         }
     }
 
-    /// Checks, in a debug build, that the module is as the last pass left it.
+    /// Checks, in a debug build, that the module is as the last pass left it:
+    /// its functions, and for a record with declarations the set of them, which
+    /// no function may join or leave outside the recorded passes, and its
+    /// declarations.
     fn assert_unchanged(&self, module: &Module, what: &str) {
+        debug_assert!(
+            self.decls.is_none() || {
+                let mut known: Vec<_> = self.current.iter().map(|snap| snap.func_ref).collect();
+                known.sort_unstable();
+                module.func_store.funcs() == known
+            },
+            "{what}: a function joined or left the module outside the recorded passes"
+        );
         debug_assert!(
             self.current.iter().all(|snap| {
                 module.func_store.view(snap.func_ref, |function| {
@@ -497,5 +508,62 @@ func public %f(v0.i256) -> i256 {
         let steps = recorder.finish(LateCleanupProfile::Speed);
         let kinds: Vec<_> = steps.passes[0].steps.iter().map(|step| step.kind).collect();
         assert_eq!(kinds, [StepKind::SccpPrune, StepKind::CfgCleanup]);
+    }
+
+    const TWO_FUNCS: &str = r#"
+target = "evm-ethereum-osaka"
+
+func private %f() {
+    block0:
+        return;
+}
+
+func private %g() {
+    block0:
+        return;
+}
+"#;
+
+    /// A record that began with `%f` alone does not take `%g`, which the
+    /// module has, for a function it follows.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "a function joined or left the module")]
+    fn a_function_added_between_passes_is_noticed() {
+        let parsed = parse_module(TWO_FUNCS).unwrap();
+        let funcs = parsed.module.funcs();
+        let recorder = StepRecorder::new_with_decls(&parsed.module, &funcs[..1]);
+        recorder.assert_unchanged(&parsed.module, "test");
+    }
+
+    /// A function dropped between passes is noticed with a message of its own.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "a function joined or left the module")]
+    fn a_function_dropped_between_passes_is_noticed() {
+        let parsed = parse_module(TWO_FUNCS).unwrap();
+        let funcs = parsed.module.funcs();
+        let recorder = StepRecorder::new_with_decls(&parsed.module, &funcs);
+        parsed.module.remove_func(funcs[1]);
+        recorder.assert_unchanged(&parsed.module, "test");
+    }
+
+    /// A record of the functions it was given, as the machine stage's is, does not
+    /// follow the set of functions of its module.
+    #[test]
+    fn a_record_without_declarations_does_not_follow_the_functions() {
+        let parsed = parse_module(TWO_FUNCS).unwrap();
+        let funcs = parsed.module.funcs();
+        let recorder = StepRecorder::new(&parsed.module, &funcs[..1]);
+        recorder.assert_unchanged(&parsed.module, "test");
+    }
+
+    /// A record that follows the functions of its module takes them all.
+    #[test]
+    fn a_record_with_the_functions_of_its_module_is_unchanged() {
+        let parsed = parse_module(TWO_FUNCS).unwrap();
+        let funcs = parsed.module.funcs();
+        let recorder = StepRecorder::new_with_decls(&parsed.module, &funcs);
+        recorder.assert_unchanged(&parsed.module, "test");
     }
 }

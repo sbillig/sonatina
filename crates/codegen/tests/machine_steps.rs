@@ -1968,6 +1968,62 @@ fn pre_machine_steps_list_the_aggregate_cleanup() {
     assert!(pass.steps.is_empty());
 }
 
+/// The dead code elimination of the legalization removes a loop that nothing
+/// reads, as it may where it proves the loop finite (a counter that steps by
+/// one up to a constant), and the step does not say that it did: the facts of
+/// every step of `pre_machine_steps` are the default, with no finite loop. It
+/// does so at `-O0`, where the module is not optimized before.
+#[test]
+fn pre_machine_steps_evm_legalize_adce_removes_a_finite_loop() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+
+func public %entry() {
+    block0:
+        v0.i256 = evm_calldata_load 0.i32;
+        jump block1;
+
+    block1:
+        v1.i256 = phi (0.i256 block0) (v2 block1);
+        v2.i256 = add v1 1.i256;
+        v3.i1 = lt v2 10.i256;
+        br v3 block1 block2;
+
+    block2:
+        mstore 0.i32 v0 i256;
+        evm_return 0.i32 32.i32;
+}
+
+object @Loop {
+  section runtime {
+    entry %entry;
+  }
+}
+"#;
+    let lowering = early_lowering(
+        source,
+        OptLevel::O0,
+        &[
+            (MachinePassKind::EvmLegalize, &["entry"]),
+            (MachinePassKind::EvmLegalizeAdce, &["entry"]),
+            (MachinePassKind::EvmLegalizeCfgCleanup, &["entry"]),
+        ],
+    );
+    let (before, after) = pass_texts(&lowering, MachinePassKind::EvmLegalizeAdce, "entry");
+    assert!(
+        before.contains("= phi ") && before.contains("br v"),
+        "{before}"
+    );
+    assert!(
+        !after.contains("= phi ") && !after.contains("br v"),
+        "{after}"
+    );
+    let facts = pass_of(&lowering, MachinePassKind::EvmLegalizeAdce).steps[0].funcs[0]
+        .facts
+        .clone();
+    assert_eq!(facts, StepFacts::default());
+}
+
 /// `%abort` never returns, so the cleanup after the legalization drops the
 /// call to `%other` that follows it, which leaves `%other` unreachable: the
 /// prune before the validation drops it.
