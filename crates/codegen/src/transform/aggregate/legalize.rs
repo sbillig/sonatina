@@ -12,7 +12,11 @@ use sonatina_ir::{
     types::CompoundType,
 };
 
-use crate::{critical_edge::CriticalEdgeSplitter, optim::adce::AdceSolver};
+use crate::{
+    critical_edge::CriticalEdgeSplitter,
+    object::lowering::StepKind,
+    optim::{adce::AdceSolver, steps::StepLog},
+};
 
 use super::shape;
 
@@ -239,6 +243,19 @@ struct AggregateLegalizeScan {
 
 impl AggregateLowerToMemoryLegalize {
     pub fn run(&mut self, func: &mut Function, module: &ModuleCtx) -> bool {
+        self.run_with_steps(func, module, None)
+    }
+
+    /// `run`, reporting its passes to `steps` in order: the critical-edge
+    /// split of its aggregate phis, the rewrite, and the cleanup, whose
+    /// rounds of `DeadSlots` and `MemAdce` take two phases each. A function
+    /// with nothing to legalize reports no step.
+    pub(crate) fn run_with_steps(
+        &mut self,
+        func: &mut Function,
+        module: &ModuleCtx,
+        mut steps: Option<&mut StepLog>,
+    ) -> bool {
         self.changed = false;
         self.materialized_addr.clear();
         self.materialized_slots.clear();
@@ -262,6 +279,8 @@ impl AggregateLowerToMemoryLegalize {
         func.rebuild_users();
 
         let blocks = self.prepare_legalize_block_order(func, scan.has_agg_phi);
+        StepLog::step(&mut steps, 0, StepKind::LegalizeEdgeSplit, func, None);
+        StepLog::next_pass(&mut steps);
         for block in blocks {
             // Aggregate phis lead their block's candidates and are rewritten together.
             let candidates = &scan.candidates[block];
@@ -281,8 +300,10 @@ impl AggregateLowerToMemoryLegalize {
             }
         }
 
+        StepLog::step(&mut steps, 0, StepKind::MemLegalize, func, None);
+        StepLog::next_pass(&mut steps);
         if self.changed {
-            self.changed |= self.cleanup_legalized_artifacts(func);
+            self.changed |= self.cleanup_legalized_artifacts(func, steps);
         }
         assert_aggregate_legalized(func, module);
         self.changed
@@ -314,20 +335,28 @@ impl AggregateLowerToMemoryLegalize {
         aggregate_legalize_block_order(func, &cfg)
     }
 
-    fn cleanup_legalized_artifacts(&mut self, func: &mut Function) -> bool {
+    fn cleanup_legalized_artifacts(
+        &mut self,
+        func: &mut Function,
+        mut steps: Option<&mut StepLog>,
+    ) -> bool {
         // User sets stay current through legalization and cleanup, so the cleanup
         // phases can share the single rebuild done before rewriting starts.
         let mut changed = false;
+        let mut phase = 0;
 
         loop {
             let removed_slots = self.remove_dead_materialized_slots(func);
+            StepLog::step(&mut steps, phase, StepKind::DeadSlots, func, None);
             let removed_dead = AdceSolver::new().run(func);
+            StepLog::step(&mut steps, phase + 1, StepKind::MemAdce, func, None);
 
             let progress = removed_slots || removed_dead;
             changed |= progress;
             if !progress {
                 return changed;
             }
+            phase += 2;
         }
     }
 

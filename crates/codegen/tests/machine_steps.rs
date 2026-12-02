@@ -3,9 +3,10 @@
 //! names each instruction once and keeps the instruction of each value, the
 //! facts of a step name values of its input and hold of it, the record is the
 //! same in every compilation, and recording it changes no byte. The record of
-//! the last four passes of the IR pipeline and the critical-edge split before
-//! machine lowering (`SectionLowering::pre_machine_steps`) is five passes of
-//! one such step each, which compose to the IR machine lowering reads.
+//! the memory legalization, the last passes of the IR pipeline and the
+//! critical-edge split before machine lowering
+//! (`SectionLowering::pre_machine_steps`) is nine passes, which compose to the
+//! IR machine lowering reads.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,14 +29,28 @@ use sonatina_ir::{
 };
 use sonatina_parser::parse_module;
 
-/// The passes of `pre_machine_steps`, in the order they run, with the kind of
-/// the one step each takes.
-const PRE_PASSES: [(MachinePassKind, StepKind); 5] = [
-    (MachinePassKind::FoldFresh, StepKind::FoldFresh),
-    (MachinePassKind::KeccakWords, StepKind::KeccakWords),
-    (MachinePassKind::PromoteMallocs, StepKind::PromoteMallocs),
-    (MachinePassKind::UnitErasure, StepKind::UnitErasure),
-    (MachinePassKind::EdgeSplit, StepKind::EdgeSplit),
+/// The passes of `pre_machine_steps`, in the order they run, with the kinds of
+/// the steps each takes: one step of its own kind at most, but for the
+/// cleanup of the memory legalization.
+const PRE_PASSES: [(MachinePassKind, &[StepKind]); 9] = [
+    (
+        MachinePassKind::LegalizeEdgeSplit,
+        &[StepKind::LegalizeEdgeSplit],
+    ),
+    (MachinePassKind::MemLegalize, &[StepKind::MemLegalize]),
+    (
+        MachinePassKind::MemCleanup,
+        &[StepKind::DeadSlots, StepKind::MemAdce],
+    ),
+    (
+        MachinePassKind::RawMemoryCleanup,
+        &[StepKind::RawMemoryCleanup],
+    ),
+    (MachinePassKind::FoldFresh, &[StepKind::FoldFresh]),
+    (MachinePassKind::KeccakWords, &[StepKind::KeccakWords]),
+    (MachinePassKind::PromoteMallocs, &[StepKind::PromoteMallocs]),
+    (MachinePassKind::UnitErasure, &[StepKind::UnitErasure]),
+    (MachinePassKind::EdgeSplit, &[StepKind::EdgeSplit]),
 ];
 
 fn compile(source: &str, opt: OptLevel, record: bool) -> Option<Vec<ObjectArtifact>> {
@@ -516,9 +531,10 @@ fn step_records(artifacts: &[ObjectArtifact]) -> Vec<(&MachineSteps, &MachineSte
 }
 
 /// The steps of `machine_steps` and `pre_machine_steps` compose to the
-/// machine IR and to the source IR. `pre_machine_steps` is the five passes of
-/// `PRE_PASSES`, each of no `func_behavior` and at most one step of its kind
-/// and of no facts, and `machine_steps` has no pass or step of the first four.
+/// machine IR and to the source IR. `pre_machine_steps` is the passes of
+/// `PRE_PASSES`, each of no `func_behavior`, of no facts, and of the steps
+/// that pass takes, and `machine_steps` has no pass or step of them but
+/// `EdgeSplit`.
 fn check_lowering(lowering: &SectionLowering) {
     check_steps(&lowering.machine_steps, &lowering.machine_ir);
     check_steps(&lowering.pre_machine_steps, &lowering.source_ir);
@@ -527,11 +543,11 @@ fn check_lowering(lowering: &SectionLowering) {
         passes.iter().map(|pass| pass.kind).collect::<Vec<_>>(),
         PRE_PASSES.map(|(pass, _)| pass)
     );
-    for (pass, (_, kind)) in passes.iter().zip(PRE_PASSES) {
+    for (pass, (_, kinds)) in passes.iter().zip(PRE_PASSES) {
         assert!(pass.func_behavior.is_none());
-        assert!(pass.steps.len() <= 1);
+        assert!(pass.steps.len() <= 1 || kinds.len() > 1);
         for step in &pass.steps {
-            assert_eq!(step.kind, kind);
+            assert!(kinds.contains(&step.kind), "{:?}", pass.kind);
             assert!(
                 step.funcs
                     .iter()
@@ -539,10 +555,11 @@ fn check_lowering(lowering: &SectionLowering) {
             );
         }
     }
+    let only_pre = &PRE_PASSES[..8];
     for pass in &lowering.machine_steps.passes {
-        assert!(!PRE_PASSES[..4].iter().any(|&(kind, _)| kind == pass.kind));
+        assert!(!only_pre.iter().any(|&(kind, _)| kind == pass.kind));
         for step in &pass.steps {
-            assert!(!PRE_PASSES[..4].iter().any(|&(_, kind)| kind == step.kind));
+            assert!(!only_pre.iter().any(|(_, kinds)| kinds.contains(&step.kind)));
         }
     }
 }
@@ -609,21 +626,63 @@ fn pre_changes(lowering: &SectionLowering) -> Vec<(MachinePassKind, Vec<&str>)> 
         .collect()
 }
 
+/// `pre_changes` of a lowering in which each of `passes` lists its functions,
+/// and no other pass lists any, with a function once for each step it is in.
+fn changes_of<'a>(
+    passes: &[(MachinePassKind, &[&'a str])],
+) -> Vec<(MachinePassKind, Vec<&'a str>)> {
+    PRE_PASSES
+        .map(|(kind, _)| {
+            let funcs = passes.iter().find(|&&(pass, _)| pass == kind);
+            (kind, funcs.map_or(Vec::new(), |&(_, funcs)| funcs.to_vec()))
+        })
+        .to_vec()
+}
+
 /// `pre_changes` of a lowering in which only `pass` lists some functions.
 fn only_changes<'a>(
     pass: MachinePassKind,
     funcs: &[&'a str],
 ) -> Vec<(MachinePassKind, Vec<&'a str>)> {
-    PRE_PASSES
-        .map(|(kind, _)| {
-            let funcs = if kind == pass {
-                funcs.to_vec()
-            } else {
-                Vec::new()
-            };
-            (kind, funcs)
+    changes_of(&[(pass, funcs)])
+}
+
+/// The kind of each step of `pass` of `pre_machine_steps` and the functions
+/// it lists, in order.
+fn pass_steps(lowering: &SectionLowering, pass: MachinePassKind) -> Vec<(StepKind, Vec<&str>)> {
+    let pass = lowering
+        .pre_machine_steps
+        .passes
+        .iter()
+        .find(|p| p.kind == pass)
+        .unwrap();
+    pass.steps
+        .iter()
+        .map(|step| {
+            let funcs = step.funcs.iter().map(|func| func.out.func.as_str());
+            (step.kind, funcs.collect())
         })
-        .to_vec()
+        .collect()
+}
+
+/// The text of `func` as the first step of `kind` that lists it leaves it.
+fn step_text<'a>(lowering: &'a SectionLowering, kind: StepKind, func: &str) -> &'a str {
+    lowering
+        .pre_machine_steps
+        .passes
+        .iter()
+        .flat_map(|pass| &pass.steps)
+        .filter(|step| step.kind == kind)
+        .flat_map(|step| &step.funcs)
+        .find(|step| step.out.func == func)
+        .map(|step| step.out.text.as_str())
+        .unwrap()
+}
+
+/// The text of `func` in `lowered`, just before the memory legalization.
+fn lowered_text<'a>(lowering: &'a SectionLowering, func: &str) -> &'a str {
+    let lowered = &lowering.pre_machine_steps.lowered;
+    &lowered.iter().find(|snap| snap.func == func).unwrap().text
 }
 
 /// The text of `func` just before `pass` of `pre_machine_steps` and after it,
@@ -927,13 +986,10 @@ object @Both {
         let lowering = recorded_lowering(source, opt);
         assert_eq!(
             pre_changes(&lowering),
-            [
-                (MachinePassKind::FoldFresh, vec![]),
-                (MachinePassKind::KeccakWords, vec!["hash"]),
-                (MachinePassKind::PromoteMallocs, vec!["entry"]),
-                (MachinePassKind::UnitErasure, vec![]),
-                (MachinePassKind::EdgeSplit, vec![]),
-            ],
+            changes_of(&[
+                (MachinePassKind::KeccakWords, &["hash"]),
+                (MachinePassKind::PromoteMallocs, &["entry"]),
+            ]),
             "{opt:?}"
         );
         let (before, after) = pass_texts(&lowering, MachinePassKind::KeccakWords, "hash");
@@ -942,6 +998,282 @@ object @Both {
         let (before, after) = pass_texts(&lowering, MachinePassKind::PromoteMallocs, "entry");
         assert_eq!(before.matches("= evm_malloc ").count(), 2, "{opt:?}");
         assert_eq!(after.matches("= evm_malloc ").count(), 1, "{opt:?}");
+    }
+}
+
+/// `%entry`'s aggregate `phi` takes its operands over the critical edges
+/// `block0 -> block2` and `block1 -> block2`, which the legalization splits
+/// before it rewrites the `phi`. The critical edge split of the pipeline's end
+/// finds none left, and where the optimizer scalarizes the aggregates first
+/// the legalization has no work.
+#[test]
+fn pre_machine_steps_list_the_legalize_edge_split() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+
+type @pair = {i256, i256};
+
+func public %entry() {
+    block0:
+        v0.i256 = evm_calldata_load 0.i32;
+        v1.@pair = agg.make @pair v0 1.i256;
+        v2.@pair = agg.make @pair 2.i256 v0;
+        v3.i1 = lt v0 2.i256;
+        br v3 block1 block2;
+
+    block1:
+        v4.i1 = lt v0 1.i256;
+        br v4 block2 block3;
+
+    block2:
+        v5.@pair = phi (v1 block0) (v2 block1);
+        v6.i256 = extract_value v5 0.i8;
+        mstore 0.i32 v6 i256;
+        evm_return 0.i32 32.i32;
+
+    block3:
+        evm_return 0.i32 0.i32;
+}
+
+object @Edge {
+  section runtime {
+    entry %entry;
+  }
+}
+"#;
+    let lowering = recorded_lowering(source, OptLevel::O0);
+    assert_eq!(
+        pre_changes(&lowering),
+        changes_of(&[
+            (MachinePassKind::LegalizeEdgeSplit, &["entry"]),
+            (MachinePassKind::MemLegalize, &["entry"]),
+            (MachinePassKind::MemCleanup, &["entry", "entry"]),
+        ])
+    );
+    let before = lowered_text(&lowering, "entry");
+    let split = step_text(&lowering, StepKind::LegalizeEdgeSplit, "entry");
+    let blocks = |text: &str| text.matches("\n    block").count();
+    assert_eq!(blocks(before), 4, "{before}");
+    assert_eq!(blocks(split), 6, "{split}");
+    assert!(before.contains("@pair = phi ") && split.contains("@pair = phi "));
+    assert!(!split.contains("= alloca "), "{split}");
+    for opt in [OptLevel::O1, OptLevel::Os, OptLevel::O2] {
+        let lowering = recorded_lowering(source, opt);
+        assert_eq!(
+            pre_changes(&lowering),
+            only_changes(MachinePassKind::EdgeSplit, &["entry"]),
+            "{opt:?}"
+        );
+    }
+}
+
+/// `%entry` loads an aggregate, which only the rewrite proper turns into a
+/// load of the leaf it reads. It leaves nothing for the cleanup.
+#[test]
+fn pre_machine_steps_list_the_aggregate_mload() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x2100
+
+type @pair = {i256, i256};
+
+func public %entry() {
+    block0:
+        v0.@pair = mload 4096.i32 @pair;
+        v1.i256 = extract_value v0 1.i8;
+        mstore 0.i32 v1 i256;
+        evm_return 0.i32 32.i32;
+}
+
+object @Mload {
+  section runtime {
+    entry %entry;
+  }
+}
+"#;
+    for opt in [OptLevel::O0, OptLevel::O1, OptLevel::Os, OptLevel::O2] {
+        let lowering = recorded_lowering(source, opt);
+        assert_eq!(
+            pre_changes(&lowering),
+            only_changes(MachinePassKind::MemLegalize, &["entry"]),
+            "{opt:?}"
+        );
+        let before = lowered_text(&lowering, "entry");
+        let after = step_text(&lowering, StepKind::MemLegalize, "entry");
+        assert!(before.contains(".@pair = mload "), "{opt:?}: {before}");
+        assert!(before.contains("= extract_value "), "{opt:?}: {before}");
+        assert!(!after.contains(".@pair = "), "{opt:?}: {after}");
+        assert!(!after.contains("= extract_value "), "{opt:?}: {after}");
+        assert!(
+            after.contains("= gep ") && after.contains("= mload "),
+            "{after}"
+        );
+    }
+}
+
+/// `%entry`'s `agg.make` of `@inner` is an operand of the one of `@outer`,
+/// which the aggregate `mstore` copies leaf by leaf. Rewriting leaves both
+/// `agg.make`s and the slots they stored their operands in, which nothing
+/// reads: `dead_slots` removes the slots and `mem_adce` the dead `agg.make`s.
+#[test]
+fn pre_machine_steps_list_the_dead_slots() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+
+type @inner = {i256, i256};
+type @outer = {@inner, i256};
+
+func public %entry() {
+    block0:
+        v0.i256 = evm_calldata_load 0.i32;
+        v1.@inner = agg.make @inner v0 1.i256;
+        v2.@outer = agg.make @outer v1 v0;
+        mstore 0.i32 v2 @outer;
+        evm_return 0.i32 96.i32;
+}
+
+object @Nested {
+  section runtime {
+    entry %entry;
+  }
+}
+"#;
+    let lowering = recorded_lowering(source, OptLevel::O0);
+    assert_eq!(
+        pre_changes(&lowering),
+        changes_of(&[
+            (MachinePassKind::MemLegalize, &["entry"]),
+            (MachinePassKind::MemCleanup, &["entry", "entry"]),
+        ])
+    );
+    assert_eq!(
+        pass_steps(&lowering, MachinePassKind::MemCleanup),
+        [
+            (StepKind::DeadSlots, vec!["entry"]),
+            (StepKind::MemAdce, vec!["entry"])
+        ]
+    );
+    let written = step_text(&lowering, StepKind::MemLegalize, "entry");
+    let swept = step_text(&lowering, StepKind::DeadSlots, "entry");
+    let cleaned = step_text(&lowering, StepKind::MemAdce, "entry");
+    assert_eq!(written.matches("= alloca ").count(), 2, "{written}");
+    assert_eq!(swept.matches("= alloca ").count(), 0, "{swept}");
+    assert_eq!(written.matches("= agg.make ").count(), 2, "{written}");
+    assert_eq!(swept.matches("= agg.make ").count(), 2, "{swept}");
+    assert_eq!(cleaned.matches("= agg.make ").count(), 0, "{cleaned}");
+    assert_eq!(swept.matches("mstore ").count(), 3, "{swept}");
+}
+
+/// `%entry` reads a field of an `agg.make`, whose slot the read keeps. The
+/// rewrite leaves the `agg.make`, which `mem_adce` alone removes.
+#[test]
+fn pre_machine_steps_list_the_mem_adce() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+
+type @pair = {i256, i256};
+
+func public %entry() {
+    block0:
+        v0.i256 = evm_calldata_load 0.i32;
+        v1.@pair = agg.make @pair v0 5.i256;
+        v2.i256 = extract_value v1 0.i8;
+        mstore 0.i32 v2 i256;
+        evm_return 0.i32 32.i32;
+}
+
+object @Extract {
+  section runtime {
+    entry %entry;
+  }
+}
+"#;
+    let lowering = recorded_lowering(source, OptLevel::O0);
+    assert_eq!(
+        pre_changes(&lowering),
+        changes_of(&[
+            (MachinePassKind::MemLegalize, &["entry"]),
+            (MachinePassKind::MemCleanup, &["entry"]),
+        ])
+    );
+    assert_eq!(
+        pass_steps(&lowering, MachinePassKind::MemCleanup),
+        [(StepKind::MemAdce, vec!["entry"])]
+    );
+    let written = step_text(&lowering, StepKind::MemLegalize, "entry");
+    let cleaned = step_text(&lowering, StepKind::MemAdce, "entry");
+    assert!(written.contains("= agg.make "), "{written}");
+    assert!(!cleaned.contains("= agg.make "), "{cleaned}");
+    assert_eq!(
+        written.matches("= alloca ").count(),
+        cleaned.matches("= alloca ").count()
+    );
+}
+
+/// `%entry` sums a local array in a loop, whose strength reduction is in the
+/// raw memory cleanup, so only it lists `%entry` where it runs, and not at
+/// O0, where the cleanup is skipped. The split at the pipeline's end lists
+/// `%entry` at all levels, for the loop's critical edge.
+#[test]
+fn pre_machine_steps_list_the_raw_memory_cleanup() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+
+func public %entry() {
+    block0:
+        v0.i256 = evm_calldata_load 0.i32;
+        v1.*[i256; 8] = alloca [i256; 8];
+        v2.*i256 = bitcast v1 *i256;
+        mstore v2 v0 i256;
+        v3.*i256 = gep v1 0.i256 1.i256;
+        mstore v3 2.i256 i256;
+        v4.*i256 = gep v1 0.i256 2.i256;
+        mstore v4 3.i256 i256;
+        v5.*i256 = gep v1 0.i256 3.i256;
+        mstore v5 4.i256 i256;
+        jump block1;
+
+    block1:
+        v10.i256 = phi (0.i256 block0) (v14 block1);
+        v11.i256 = phi (0.i256 block0) (v12 block1);
+        v13.*i256 = gep v1 0.i256 v11;
+        v15.i256 = mload v13 i256;
+        v14.i256 = add v10 v15;
+        v12.i256 = add v11 1.i256;
+        v16.i1 = lt v12 4.i256;
+        br v16 block1 block2;
+
+    block2:
+        mstore 0.i32 v14 i256;
+        evm_return 0.i32 32.i32;
+}
+
+object @RawLoop {
+  section runtime {
+    entry %entry;
+  }
+}
+"#;
+    let lowering = recorded_lowering(source, OptLevel::O0);
+    assert_eq!(
+        pre_changes(&lowering),
+        only_changes(MachinePassKind::EdgeSplit, &["entry"])
+    );
+    for opt in [OptLevel::O1, OptLevel::Os, OptLevel::O2] {
+        let lowering = recorded_lowering(source, opt);
+        assert_eq!(
+            pre_changes(&lowering),
+            changes_of(&[
+                (MachinePassKind::RawMemoryCleanup, &["entry"]),
+                (MachinePassKind::EdgeSplit, &["entry"]),
+            ]),
+            "{opt:?}"
+        );
+        let before = lowered_text(&lowering, "entry");
+        let after = step_text(&lowering, StepKind::RawMemoryCleanup, "entry");
+        assert_eq!(before.matches("= phi ").count(), 2, "{opt:?}: {before}");
+        assert_eq!(after.matches("= phi ").count(), 3, "{opt:?}: {after}");
+        assert!(after.contains("= ptr_to_int "), "{opt:?}: {after}");
     }
 }
 

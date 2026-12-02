@@ -1,6 +1,7 @@
 //! A record of how the EVM backend lowered a section: the IR machine lowering
-//! read and the four IR pipeline passes and the critical-edge split that made
-//! it from the IR before them (`SectionLowering::pre_machine_steps`), the
+//! read and the memory legalization, the IR pipeline passes after it and the
+//! critical-edge split that made it from the IR before them
+//! (`SectionLowering::pre_machine_steps`), the
 //! machine IR the section's code is emitted from, each step of the machine
 //! stage between the machine IR lowering built and that one
 //! (`SectionLowering::machine_steps`), and what connects the machine IR to
@@ -44,7 +45,8 @@ use crate::isa::evm::LateCleanupProfile;
 pub struct SectionLowering {
     /// The section's module after the backend's IR pipeline and its
     /// critical-edge split: what machine lowering reads. `pre_machine_steps`
-    /// records how the pipeline's last four passes and the split made it.
+    /// records how the pipeline's memory legalization, its last passes and the
+    /// split made it.
     pub source_ir: String,
     /// The machine module the section's code is emitted from.
     pub machine_ir: String,
@@ -74,13 +76,16 @@ pub struct SectionLowering {
     pub symbols: Vec<(String, SymbolDef)>,
     /// How the machine stage turned the lowered machine IR into `machine_ir`.
     pub machine_steps: MachineSteps,
-    /// The last passes of the IR pipeline and the critical-edge split that
-    /// made `source_ir`: `lowered` is each function of the section just
-    /// before `fold_fresh`, and the passes are always `FoldFresh`,
-    /// `KeccakWords`, `PromoteMallocs`, `UnitErasure` and `EdgeSplit`, in that
-    /// order. Each has no `func_behavior`, and at most one step, of the kind
-    /// that matches it, listing the functions the pass changed with default
-    /// facts. `machine_steps` has none of the first four kinds.
+    /// The memory legalization and the last passes of the IR pipeline and the
+    /// critical-edge split that made `source_ir`: `lowered` is each function of
+    /// the section just before the memory legalization, and the passes are
+    /// always `LegalizeEdgeSplit`, `MemLegalize`, `MemCleanup`,
+    /// `RawMemoryCleanup`, `FoldFresh`, `KeccakWords`, `PromoteMallocs`,
+    /// `UnitErasure` and `EdgeSplit`, in that order. Each has no
+    /// `func_behavior` and default facts. All but `MemCleanup` have at most one
+    /// step, of the kind that matches them, listing the functions the pass
+    /// changed; `MemCleanup` has any number, each of kind `DeadSlots` or
+    /// `MemAdce`. `machine_steps` has none of these but `EdgeSplit`.
     pub pre_machine_steps: MachineSteps,
 }
 
@@ -94,10 +99,13 @@ pub struct MachineSteps {
     pub profile: LateCleanupProfile,
     /// Every function of the section as the first pass found it: as lowering
     /// built it, for `machine_steps`, and for `pre_machine_steps`, just before
-    /// `fold_fresh`.
+    /// the memory legalization.
     pub lowered: Vec<FuncSnap>,
     /// The passes in the order they ran. Every function finishes a pass
-    /// before any starts the next.
+    /// before any starts the next, but for the first three passes of
+    /// `pre_machine_steps`, which the legalization runs on one function after
+    /// another and which are recorded as if each ran on all of them in turn:
+    /// a function's passes depend on no other function.
     pub passes: Vec<MachinePass>,
 }
 
@@ -131,8 +139,10 @@ pub struct FuncSummary {
     pub mutates: bool,
 }
 
-/// The pass of a `MachinePass`. `FoldFresh`, `KeccakWords`, `PromoteMallocs`
-/// and `UnitErasure` are passes of the IR pipeline, and of
+/// The pass of a `MachinePass`. `LegalizeEdgeSplit`, `MemLegalize`,
+/// `MemCleanup` and `RawMemoryCleanup` are the memory legalization and the
+/// cleanup after it, and `FoldFresh`, `KeccakWords`, `PromoteMallocs` and
+/// `UnitErasure` the passes of the IR pipeline after them, all of
 /// `SectionLowering::pre_machine_steps` only; `EdgeSplit` is in both records;
 /// the others are in `machine_steps` only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +157,10 @@ pub enum MachinePassKind {
     LowerSwitches,
     BranchConditions,
     CoalesceCopies,
+    LegalizeEdgeSplit,
+    MemLegalize,
+    MemCleanup,
+    RawMemoryCleanup,
     FoldFresh,
     KeccakWords,
     PromoteMallocs,
@@ -168,7 +182,8 @@ pub struct MachineStep {
 /// `ScalarCanonicalize` or `KnownBitsSimplify` runs rounds of its step. A step
 /// of rounds is one round, the same round of each function it lists. The
 /// passes of `SectionLowering::pre_machine_steps` are of one step of their own
-/// kind each.
+/// kind each, but `MemCleanup`, which runs `DeadSlots` and `MemAdce` in turn,
+/// one pair for each round of the cleanup that some function took.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepKind {
     CfgCleanup,
@@ -183,6 +198,11 @@ pub enum StepKind {
     LowerSwitches,
     BranchConditions,
     CoalesceCopies,
+    LegalizeEdgeSplit,
+    MemLegalize,
+    DeadSlots,
+    MemAdce,
+    RawMemoryCleanup,
     FoldFresh,
     KeccakWords,
     PromoteMallocs,

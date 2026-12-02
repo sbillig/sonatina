@@ -36,7 +36,7 @@ use super::{
 pub(crate) struct EvmPipelineArtifacts {
     pub(crate) funcs: Vec<FuncRef>,
     pub(crate) ptr_escape: PtrEscapeSummaries,
-    /// The record of the last passes, from `fold_fresh_aggregates` on, if the
+    /// The record of the last phases, from `memory_legalization` on, if the
     /// backend records the lowering.
     pub(crate) recorder: Option<StepRecorder>,
 }
@@ -109,22 +109,33 @@ impl<'a> EvmPipeline<'a> {
             "mandatory",
             EvmPipelineContext::run_validate_lowering_ir,
         )?;
+        ctx.recorder = self
+            .backend
+            .record_lowering
+            .then(|| StepRecorder::new(ctx.module(), &ctx.funcs));
         ctx.run_phase(
             "memory_legalization",
             "mandatory",
             EvmPipelineContext::run_memory_legalization,
         )?;
-        if optional_cleanup {
-            ctx.run_phase(
-                "raw_memory_cleanup",
-                "optional",
-                EvmPipelineContext::run_raw_memory_cleanup,
-            )?;
-        }
-        ctx.recorder = self
-            .backend
-            .record_lowering
-            .then(|| StepRecorder::new(ctx.module(), &ctx.funcs));
+        // The pass is recorded, empty, where the phase does not run.
+        let kind = (
+            MachinePassKind::RawMemoryCleanup,
+            StepKind::RawMemoryCleanup,
+        );
+        let mut recorder = ctx.recorder.take();
+        StepRecorder::run_module_pass(recorder.as_mut(), work.module(), kind, || {
+            if optional_cleanup {
+                ctx.run_phase(
+                    "raw_memory_cleanup",
+                    "optional",
+                    EvmPipelineContext::run_raw_memory_cleanup,
+                )
+            } else {
+                Ok(())
+            }
+        })?;
+        ctx.recorder = recorder;
         ctx.run_phase(
             "fold_fresh_aggregates",
             "mandatory",
@@ -335,21 +346,30 @@ impl EvmPipelineContext<'_> {
     }
 
     fn run_memory_legalization(&mut self) -> Result<(), String> {
-        {
-            let module = self.module();
-            let module_ctx = &module.ctx;
-            for &func in &self.funcs {
+        let module = self.work.module();
+        let module_ctx = &module.ctx;
+        let kinds = [
+            MachinePassKind::LegalizeEdgeSplit,
+            MachinePassKind::MemLegalize,
+            MachinePassKind::MemCleanup,
+        ];
+        let recorder = self.recorder.as_mut();
+        StepRecorder::run_passes(
+            recorder,
+            module,
+            &self.funcs,
+            &kinds,
+            |func, function, steps| {
                 let _span = trace_span!(
                     "sonatina.codegen.evm.aggregate_legalize.func",
                     func_ref = func.as_u32()
                 )
                 .entered();
-                module.func_store.modify(func, |function| {
-                    AggregateLowerToMemoryLegalize::default().run(function, module_ctx);
-                    assert_aggregate_legalized(function, module_ctx);
-                });
-            }
-        }
+                AggregateLowerToMemoryLegalize::default()
+                    .run_with_steps(function, module_ctx, steps);
+                assert_aggregate_legalized(function, module_ctx);
+            },
+        );
         // Later memory planning reads summaries against the lowered call signatures.
         self.ptr_escape = Some(compute_ptr_escape_summaries(
             self.module(),

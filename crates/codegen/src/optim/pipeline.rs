@@ -1000,7 +1000,7 @@ fn run_module_pass(
     };
     match (funcs, recorder) {
         (Some(funcs), Some(recorder)) => {
-            let logs = recorder.begin_pass(module, pass.into());
+            let logs = recorder.begin_passes(module, &[pass.into()]);
             let logs = sonatina_ir::parallel::map_owned(
                 &module.func_store,
                 funcs.iter().copied().zip(logs).collect(),
@@ -1011,7 +1011,7 @@ fn run_module_pass(
                     log
                 },
             );
-            recorder.end_pass(logs);
+            recorder.end_passes(logs);
         }
         (Some(funcs), None) => {
             sonatina_ir::parallel::for_each(&module.func_store, funcs, |&func_ref| {
