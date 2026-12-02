@@ -98,6 +98,32 @@ impl AdceSolver {
         changed || cleaned_cfg
     }
 
+    /// `run`, reporting to `steps` the function as `MemAdce` in phase
+    /// `first_phase` once all rounds of dead code elimination are done, and as
+    /// `MemCfgCleanup` in the next once the cleanup has run: the record of the
+    /// memory legalization, which has no facts and takes the rounds as one step.
+    pub(crate) fn run_with_cleanup_steps(
+        &mut self,
+        func: &mut Function,
+        mut steps: Option<&mut StepLog>,
+        first_phase: usize,
+    ) -> bool {
+        let mut changed = false;
+        while self.run_dce(func, false).0 {
+            changed = true;
+        }
+        StepLog::step(&mut steps, first_phase, StepKind::MemAdce, func, None);
+        let cleaned_cfg = CfgCleanup::new().run(func);
+        StepLog::step(
+            &mut steps,
+            first_phase + 1,
+            StepKind::MemCfgCleanup,
+            func,
+            None,
+        );
+        changed || cleaned_cfg
+    }
+
     /// Returns `true` if dead code elimination changed the function, and, if
     /// `record`, the loops it may remove, which it proved finite.
     fn run_dce(&mut self, func: &mut Function, record: bool) -> (bool, Option<Vec<FiniteLoop>>) {

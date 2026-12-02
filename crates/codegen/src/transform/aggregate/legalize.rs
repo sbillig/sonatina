@@ -248,8 +248,8 @@ impl AggregateLowerToMemoryLegalize {
 
     /// `run`, reporting its passes to `steps` in order: the critical-edge
     /// split of its aggregate phis, the rewrite, and the cleanup, whose
-    /// rounds of `DeadSlots` and `MemAdce` take two phases each. A function
-    /// with nothing to legalize reports no step.
+    /// rounds of `DeadSlots`, `MemAdce` and `MemCfgCleanup` take three phases
+    /// each. A function with nothing to legalize reports no step.
     pub(crate) fn run_with_steps(
         &mut self,
         func: &mut Function,
@@ -348,15 +348,15 @@ impl AggregateLowerToMemoryLegalize {
         loop {
             let removed_slots = self.remove_dead_materialized_slots(func);
             StepLog::step(&mut steps, phase, StepKind::DeadSlots, func, None);
-            let removed_dead = AdceSolver::new().run(func);
-            StepLog::step(&mut steps, phase + 1, StepKind::MemAdce, func, None);
+            let removed_dead =
+                AdceSolver::new().run_with_cleanup_steps(func, steps.as_deref_mut(), phase + 1);
 
             let progress = removed_slots || removed_dead;
             changed |= progress;
             if !progress {
                 return changed;
             }
-            phase += 2;
+            phase += 3;
         }
     }
 

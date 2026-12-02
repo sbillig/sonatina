@@ -84,8 +84,9 @@ pub struct SectionLowering {
     /// `UnitErasure` and `EdgeSplit`, in that order. Each has no
     /// `func_behavior` and default facts. All but `MemCleanup` have at most one
     /// step, of the kind that matches them, listing the functions the pass
-    /// changed; `MemCleanup` has any number, each of kind `DeadSlots` or
-    /// `MemAdce`. `machine_steps` has none of these but `EdgeSplit`.
+    /// changed; `MemCleanup` has any number, each of kind `DeadSlots`,
+    /// `MemAdce` or `MemCfgCleanup`. `machine_steps` has none of these but
+    /// `EdgeSplit`.
     pub pre_machine_steps: MachineSteps,
 }
 
@@ -182,8 +183,10 @@ pub struct MachineStep {
 /// `ScalarCanonicalize` or `KnownBitsSimplify` runs rounds of its step. A step
 /// of rounds is one round, the same round of each function it lists. The
 /// passes of `SectionLowering::pre_machine_steps` are of one step of their own
-/// kind each, but `MemCleanup`, which runs `DeadSlots` and `MemAdce` in turn,
-/// one pair for each round of the cleanup that some function took.
+/// kind each, but `MemCleanup`, which runs `DeadSlots`, `MemAdce` and
+/// `MemCfgCleanup` in turn, one triple for each round of the cleanup that some
+/// function took. `MemAdce` is the dead code of one `AdceSolver` run removed,
+/// all its rounds, and `MemCfgCleanup` the `CfgCleanup` that ends the run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepKind {
     CfgCleanup,
@@ -202,6 +205,7 @@ pub enum StepKind {
     MemLegalize,
     DeadSlots,
     MemAdce,
+    MemCfgCleanup,
     RawMemoryCleanup,
     FoldFresh,
     KeccakWords,

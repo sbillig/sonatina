@@ -40,7 +40,11 @@ const PRE_PASSES: [(MachinePassKind, &[StepKind]); 9] = [
     (MachinePassKind::MemLegalize, &[StepKind::MemLegalize]),
     (
         MachinePassKind::MemCleanup,
-        &[StepKind::DeadSlots, StepKind::MemAdce],
+        &[
+            StepKind::DeadSlots,
+            StepKind::MemAdce,
+            StepKind::MemCfgCleanup,
+        ],
     ),
     (
         MachinePassKind::RawMemoryCleanup,
@@ -1208,6 +1212,206 @@ object @Extract {
         written.matches("= alloca ").count(),
         cleaned.matches("= alloca ").count()
     );
+}
+
+/// `%entry` loads an aggregate in `block0` and reads a field of it in `block1`,
+/// which ends in a `jump` to the `phi` of `block2`. The rewrite turns the
+/// `mload` into a load of the leaf in `block0`, which leaves `block1` a `jump`
+/// alone. Nothing is dead, so of the cleanup only `mem_cfg_cleanup` lists
+/// `%entry`: it removes `block1` and retargets the `br` and the `phi`. The
+/// split at the pipeline's end finds the edge `block0 -> block2` critical.
+#[test]
+fn pre_machine_steps_list_the_mem_cfg_cleanup() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x2100
+
+type @pair = {i256, i256};
+
+func public %entry() {
+    block0:
+        v0.@pair = mload 4096.i32 @pair;
+        v1.i256 = evm_calldata_load 0.i32;
+        v2.i1 = lt v1 2.i256;
+        br v2 block1 block3;
+
+    block1:
+        v3.i256 = extract_value v0 1.i8;
+        jump block2;
+
+    block2:
+        v4.i256 = phi (v3 block1) (7.i256 block3);
+        mstore 0.i32 v4 i256;
+        evm_return 0.i32 32.i32;
+
+    block3:
+        mstore 32.i32 7.i256 i256;
+        jump block2;
+}
+
+object @Tunnel {
+  section runtime {
+    entry %entry;
+  }
+}
+"#;
+    for opt in [OptLevel::O0, OptLevel::O1, OptLevel::Os, OptLevel::O2] {
+        let lowering = recorded_lowering(source, opt);
+        assert_eq!(
+            pre_changes(&lowering),
+            changes_of(&[
+                (MachinePassKind::MemLegalize, &["entry"]),
+                (MachinePassKind::MemCleanup, &["entry"]),
+                (MachinePassKind::EdgeSplit, &["entry"]),
+            ]),
+            "{opt:?}"
+        );
+        assert_eq!(
+            pass_steps(&lowering, MachinePassKind::MemCleanup),
+            [(StepKind::MemCfgCleanup, vec!["entry"])],
+            "{opt:?}"
+        );
+        let written = step_text(&lowering, StepKind::MemLegalize, "entry");
+        let cleaned = step_text(&lowering, StepKind::MemCfgCleanup, "entry");
+        assert!(
+            written.contains("block1:\n        jump block2;\n"),
+            "{opt:?}: {written}"
+        );
+        assert!(!cleaned.contains("block1"), "{opt:?}: {cleaned}");
+        assert!(
+            cleaned.contains(" block0) (7.i256 block3);"),
+            "{opt:?}: {cleaned}"
+        );
+        assert_eq!(
+            written.matches("\n    block").count() - 1,
+            cleaned.matches("\n    block").count(),
+            "{opt:?}"
+        );
+    }
+}
+
+/// `mem_adce` is the whole dead code removal of `AdceSolver`, which also
+/// removes the blocks no live instruction needs. `%entry`'s aggregate `phi`
+/// and critical edges are those of `pre_machine_steps_list_the_legalize_edge_split`,
+/// and `block3`, which two critical edges lead to, has no `phi`: the
+/// legalization splits those edges too, and `mem_adce` removes the blocks it
+/// adds there, which hold a `jump` alone, so `mem_cfg_cleanup` has nothing left.
+#[test]
+fn pre_machine_steps_mem_adce_removes_the_blocks_before_a_block_without_phi() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+
+type @pair = {i256, i256};
+
+func public %entry() {
+    block0:
+        v0.i256 = evm_calldata_load 0.i32;
+        v1.@pair = agg.make @pair v0 1.i256;
+        v2.@pair = agg.make @pair 2.i256 v0;
+        v3.i1 = lt v0 2.i256;
+        br v3 block1 block2;
+
+    block1:
+        v4.i1 = lt v0 1.i256;
+        br v4 block2 block3;
+
+    block2:
+        v5.@pair = phi (v1 block0) (v2 block1);
+        v6.i256 = extract_value v5 0.i8;
+        v7.i1 = lt v6 5.i256;
+        br v7 block3 block4;
+
+    block3:
+        mstore 0.i32 v0 i256;
+        evm_return 0.i32 32.i32;
+
+    block4:
+        evm_return 0.i32 0.i32;
+}
+
+object @Forwarding {
+  section runtime {
+    entry %entry;
+  }
+}
+"#;
+    let lowering = recorded_lowering(source, OptLevel::O0);
+    assert_eq!(
+        pass_steps(&lowering, MachinePassKind::MemCleanup),
+        [
+            (StepKind::DeadSlots, vec!["entry"]),
+            (StepKind::MemAdce, vec!["entry"]),
+        ]
+    );
+    let blocks = |text: &str| text.matches("\n    block").count();
+    let swept = step_text(&lowering, StepKind::DeadSlots, "entry");
+    let cleaned = step_text(&lowering, StepKind::MemAdce, "entry");
+    assert_eq!(blocks(swept), 9, "{swept}");
+    assert_eq!(blocks(cleaned), 7, "{cleaned}");
+    assert!(swept.contains("= agg.make ") && !cleaned.contains("= agg.make "));
+}
+
+/// A round of the cleanup takes its three steps in order. `%entry` stores a
+/// nested `agg.make`, whose slots only `dead_slots` removes before `mem_adce`
+/// removes the `agg.make`s, and reads a field of an aggregate `mload` in
+/// `block1`, which the rewrite leaves a `jump` to a `phi` that `mem_adce`
+/// keeps and `mem_cfg_cleanup` removes.
+#[test]
+fn pre_machine_steps_take_the_cleanup_steps_in_order() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x2100
+
+type @inner = {i256, i256};
+type @outer = {@inner, i256};
+type @pair = {i256, i256};
+
+func public %entry() {
+    block0:
+        v0.i256 = evm_calldata_load 0.i32;
+        v1.@inner = agg.make @inner v0 1.i256;
+        v2.@outer = agg.make @outer v1 v0;
+        mstore 160.i32 v2 @outer;
+        v3.@pair = mload 4096.i32 @pair;
+        v4.i1 = lt v0 2.i256;
+        br v4 block1 block3;
+
+    block1:
+        v5.i256 = extract_value v3 1.i8;
+        jump block2;
+
+    block2:
+        v6.i256 = phi (v5 block1) (7.i256 block3);
+        mstore 0.i32 v6 i256;
+        evm_return 0.i32 32.i32;
+
+    block3:
+        mstore 32.i32 7.i256 i256;
+        jump block2;
+}
+
+object @Round {
+  section runtime {
+    entry %entry;
+  }
+}
+"#;
+    let lowering = recorded_lowering(source, OptLevel::O0);
+    assert_eq!(
+        pass_steps(&lowering, MachinePassKind::MemCleanup),
+        [
+            (StepKind::DeadSlots, vec!["entry"]),
+            (StepKind::MemAdce, vec!["entry"]),
+            (StepKind::MemCfgCleanup, vec!["entry"]),
+        ]
+    );
+    let blocks = |text: &str| text.matches("\n    block").count();
+    let swept = step_text(&lowering, StepKind::DeadSlots, "entry");
+    let cleaned = step_text(&lowering, StepKind::MemAdce, "entry");
+    let tidied = step_text(&lowering, StepKind::MemCfgCleanup, "entry");
+    assert!(swept.contains("= agg.make ") && !cleaned.contains("= agg.make "));
+    assert_eq!(blocks(swept), blocks(cleaned), "{cleaned}");
+    assert_eq!(blocks(cleaned), blocks(tidied) + 1, "{tidied}");
 }
 
 /// `%entry` sums a local array in a loop, whose strength reduction is in the
