@@ -517,8 +517,8 @@ fn step_records(artifacts: &[ObjectArtifact]) -> Vec<(&MachineSteps, &MachineSte
 
 /// The steps of `machine_steps` and `pre_machine_steps` compose to the
 /// machine IR and to the source IR. `pre_machine_steps` is the five passes of
-/// `PRE_PASSES`, each of at most one step of its kind and of no facts, and
-/// `machine_steps` has no pass or step of the first four.
+/// `PRE_PASSES`, each of no `func_behavior` and at most one step of its kind
+/// and of no facts, and `machine_steps` has no pass or step of the first four.
 fn check_lowering(lowering: &SectionLowering) {
     check_steps(&lowering.machine_steps, &lowering.machine_ir);
     check_steps(&lowering.pre_machine_steps, &lowering.source_ir);
@@ -528,6 +528,7 @@ fn check_lowering(lowering: &SectionLowering) {
         PRE_PASSES.map(|(pass, _)| pass)
     );
     for (pass, (_, kind)) in passes.iter().zip(PRE_PASSES) {
+        assert!(pass.func_behavior.is_none());
         assert!(pass.steps.len() <= 1);
         for step in &pass.steps {
             assert_eq!(step.kind, kind);
@@ -691,8 +692,13 @@ object @Contract {
     );
     let steps = &lowering.pre_machine_steps;
     let lowered = steps.lowered.iter().find(|snap| snap.func == "f").unwrap();
+    let split = steps
+        .passes
+        .iter()
+        .find(|pass| pass.kind == MachinePassKind::EdgeSplit)
+        .unwrap();
     assert_eq!(
-        steps.passes[4].steps[0].funcs[0].out.insts.len(),
+        split.steps[0].funcs[0].out.insts.len(),
         lowered.insts.len() + 1
     );
 }
@@ -818,9 +824,10 @@ object @Promote {
 }
 "#;
     let lowering = recorded_lowering(source, OptLevel::O0);
-    assert_eq!(
-        pre_changes(&lowering),
-        only_changes(MachinePassKind::PromoteMallocs, &[])
+    assert!(
+        pre_changes(&lowering)
+            .iter()
+            .all(|(_, funcs)| funcs.is_empty())
     );
     for opt in [OptLevel::O1, OptLevel::Os, OptLevel::O2] {
         let lowering = recorded_lowering(source, opt);
@@ -833,6 +840,108 @@ object @Promote {
         assert_eq!(before.matches("= evm_malloc ").count(), 2, "{opt:?}");
         assert_eq!(after.matches("= evm_malloc ").count(), 1, "{opt:?}");
         assert!(after.contains("= alloca "), "{opt:?}");
+    }
+}
+
+/// `%entry` hashes no words, which `keccak_words` folds to the digest of the
+/// empty preimage in place of a buffer and a hash.
+#[test]
+fn pre_machine_steps_list_the_empty_keccak_words() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+
+func public %entry() {
+    block0:
+        v0.i256 = evm_keccak256_words;
+        mstore 0.i32 v0 i256;
+        evm_return 0.i32 32.i32;
+}
+
+object @Contract {
+  section runtime {
+    entry %entry;
+  }
+}
+"#;
+    let lowering = recorded_lowering(source, OptLevel::O0);
+    assert_eq!(
+        pre_changes(&lowering),
+        only_changes(MachinePassKind::KeccakWords, &["entry"])
+    );
+    let (before, after) = pass_texts(&lowering, MachinePassKind::KeccakWords, "entry");
+    assert!(before.contains("= evm_keccak256_words;"), "{before}");
+    assert!(!after.contains("evm_keccak256_words"), "{after}");
+    assert!(!after.contains("= alloca ") && !after.contains("= evm_keccak256 "));
+    assert!(
+        after.contains(
+            "-26314937019391520585146947054695941613947897212292807772047415823230471658384.i256"
+        ),
+        "{after}"
+    );
+}
+
+/// `%hash` hashes words and `%entry` has a private buffer that runs once, so
+/// where the backend cleans up late `keccak_words` and `promote_mallocs`, which
+/// run in one phase, list `%hash` and `%entry` respectively and nothing else.
+#[test]
+fn pre_machine_steps_split_the_keccak_words_from_the_promoted_malloc() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+
+func inline(never) private %hash(v0.i256) -> i256 {
+    block0:
+        v1.i256 = evm_keccak256_words v0 v0;
+        return v1;
+}
+
+func inline(never) private %note() {
+    block0:
+        evm_sstore 0.i256 1.i256;
+        return;
+}
+
+func public %entry() {
+    block0:
+        v0.i256 = evm_calldata_load 0.i32;
+        v1.i256 = call %hash v0;
+        v2.*i256 = evm_malloc 32.i256;
+        mstore v2 v1 i256;
+        call %note;
+        v3.i256 = mload v2 i256;
+        v4.*i256 = evm_malloc 64.i256;
+        v5.i256 = ptr_to_int v4 i256;
+        mstore v4 v5 i256;
+        v6.i256 = mload v4 i256;
+        v7.i256 = add v3 v6;
+        mstore 0.i256 v7 i256;
+        evm_return 0.i256 32.i256;
+}
+
+object @Both {
+  section runtime {
+    entry %entry;
+  }
+}
+"#;
+    for opt in [OptLevel::O1, OptLevel::Os, OptLevel::O2] {
+        let lowering = recorded_lowering(source, opt);
+        assert_eq!(
+            pre_changes(&lowering),
+            [
+                (MachinePassKind::FoldFresh, vec![]),
+                (MachinePassKind::KeccakWords, vec!["hash"]),
+                (MachinePassKind::PromoteMallocs, vec!["entry"]),
+                (MachinePassKind::UnitErasure, vec![]),
+                (MachinePassKind::EdgeSplit, vec![]),
+            ],
+            "{opt:?}"
+        );
+        let (before, after) = pass_texts(&lowering, MachinePassKind::KeccakWords, "hash");
+        assert_eq!(before.matches("evm_keccak256_words").count(), 1, "{opt:?}");
+        assert!(!after.contains("evm_keccak256_words"), "{opt:?}: {after}");
+        let (before, after) = pass_texts(&lowering, MachinePassKind::PromoteMallocs, "entry");
+        assert_eq!(before.matches("= evm_malloc ").count(), 2, "{opt:?}");
+        assert_eq!(after.matches("= evm_malloc ").count(), 1, "{opt:?}");
     }
 }
 
