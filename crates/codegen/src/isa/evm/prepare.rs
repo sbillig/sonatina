@@ -926,6 +926,7 @@ pub(crate) fn prepare_section(
     let pipeline = pipeline.run(&work)?;
     let funcs = pipeline.funcs;
     let ptr_escape = pipeline.ptr_escape;
+    let recorder = pipeline.recorder;
     let membership = work.membership();
 
     {
@@ -933,7 +934,7 @@ pub(crate) fn prepare_section(
         func_behavior::analyze_module(module);
     }
 
-    prepare_machine_section_after_pipeline(backend, work, funcs, ptr_escape, membership)
+    prepare_machine_section_after_pipeline(backend, work, funcs, ptr_escape, recorder, membership)
 }
 
 fn prepare_machine_section_after_pipeline(
@@ -941,19 +942,16 @@ fn prepare_machine_section_after_pipeline(
     work: SectionWorkModule,
     funcs: Vec<FuncRef>,
     ptr_escape: PtrEscapeSummaries,
+    mut pre: Option<StepRecorder>,
     membership: SectionMembership,
 ) -> Result<EvmPreparedSection, String> {
     let source_module = work.module();
-    let pre = backend
-        .record_lowering
-        .then(|| StepRecorder::new(source_module, &funcs));
-    let pre_analyses = compute_high_evm_pre_analyses(source_module, &funcs, backend, &ptr_escape);
-    // The splitter ran in the analyses, which change nothing else.
-    let pre_machine_steps = pre.map(|mut pre| {
-        let kind = (MachinePassKind::EdgeSplit, StepKind::EdgeSplit);
-        StepRecorder::run_pass(Some(&mut pre), source_module, &funcs, kind, |_| {});
-        pre.finish(backend.late_cleanup_profile)
+    // The splitter runs in the analyses, which change nothing else.
+    let kind = (MachinePassKind::EdgeSplit, StepKind::EdgeSplit);
+    let pre_analyses = StepRecorder::run_module_pass(pre.as_mut(), source_module, kind, || {
+        compute_high_evm_pre_analyses(source_module, &funcs, backend, &ptr_escape)
     });
+    let pre_machine_steps = pre.map(|pre| pre.finish(backend.late_cleanup_profile));
     let schedule = CallGraphSchedule::compute(source_module, &funcs);
     let fixed_reservations = scan_fixed_reservations(
         source_module,
@@ -1040,19 +1038,19 @@ fn prepare_machine_section_after_pipeline(
                 (func, addrs)
             })
             .collect();
-        let machine_analyses = prepare_machine_stackify_analyses(
-            machine.work.module(),
-            &machine_schedule,
-            backend,
-            &placement,
-            &machine_allocation_addrs,
-            &search_caches,
-        )?;
-        if let Some(recorder) = recorder.as_mut() {
-            // The splitter ran in the analyses, which change nothing else.
-            let kind = (MachinePassKind::EdgeSplit, StepKind::EdgeSplit);
-            StepRecorder::run_pass(Some(recorder), machine.work.module(), &funcs, kind, |_| {});
-        }
+        // The splitter runs in the analyses, which change nothing else.
+        let kind = (MachinePassKind::EdgeSplit, StepKind::EdgeSplit);
+        let machine_analyses =
+            StepRecorder::run_module_pass(recorder.as_mut(), machine.work.module(), kind, || {
+                prepare_machine_stackify_analyses(
+                    machine.work.module(),
+                    &machine_schedule,
+                    backend,
+                    &placement,
+                    &machine_allocation_addrs,
+                    &search_caches,
+                )
+            })?;
         // Recompute fixed-slot effects from the current machine allocation.
         let actual_fixed_slot_effects: FxHashSet<FuncRef> = machine_analyses
             .iter()

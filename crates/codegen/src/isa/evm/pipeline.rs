@@ -4,12 +4,14 @@ use tracing::{debug_span, info_span, trace_span};
 
 use crate::{
     machinst::lower::SectionWorkModule,
+    object::lowering::{MachinePassKind, StepKind},
     optim::{
         constref_specialize::specialize_private_constrefs,
         dead_arg::{DeadArgElimConfig, run_dead_arg_elim},
         dead_ret::{DeadRetElimConfig, run_dead_ret_elim},
         forwarded_ret::{ForwardedRetElimConfig, run_forwarded_ret_elim},
         pipeline::{Pass, run_function_pass_round},
+        steps::StepRecorder,
         uniform_const_arg::run_uniform_const_arg_binding,
     },
     transform::{
@@ -34,6 +36,9 @@ use super::{
 pub(crate) struct EvmPipelineArtifacts {
     pub(crate) funcs: Vec<FuncRef>,
     pub(crate) ptr_escape: PtrEscapeSummaries,
+    /// The record of the last passes, from `fold_fresh_aggregates` on, if the
+    /// backend records the lowering.
+    pub(crate) recorder: Option<StepRecorder>,
 }
 
 pub(crate) struct EvmPipeline<'a> {
@@ -47,6 +52,7 @@ struct EvmPipelineContext<'a> {
     roots: Vec<FuncRef>,
     func_behavior_dirty: bool,
     ptr_escape: Option<PtrEscapeSummaries>,
+    recorder: Option<StepRecorder>,
 }
 
 impl<'a> EvmPipeline<'a> {
@@ -64,6 +70,7 @@ impl<'a> EvmPipeline<'a> {
                 .collect(),
             func_behavior_dirty: true,
             ptr_escape: None,
+            recorder: None,
         };
         let optional_cleanup = self.backend.late_cleanup_profile != LateCleanupProfile::Off;
         let _span = info_span!(
@@ -114,6 +121,10 @@ impl<'a> EvmPipeline<'a> {
                 EvmPipelineContext::run_raw_memory_cleanup,
             )?;
         }
+        ctx.recorder = self
+            .backend
+            .record_lowering
+            .then(|| StepRecorder::new(ctx.module(), &ctx.funcs));
         ctx.run_phase(
             "fold_fresh_aggregates",
             "mandatory",
@@ -140,6 +151,7 @@ impl<'a> EvmPipeline<'a> {
             ptr_escape: ctx
                 .ptr_escape
                 .ok_or_else(|| "missing ptr escape summaries after EVM pipeline".to_string())?,
+            recorder: ctx.recorder,
         })
     }
 }
@@ -409,11 +421,11 @@ impl EvmPipelineContext<'_> {
     /// Folds the fresh insert chains the IR passes made into `agg.make`s.
     /// Runs after the last IR pass; the phases after it make no such chain.
     fn run_fold_fresh_aggregates(&mut self) -> Result<(), String> {
-        for &func in &self.funcs {
-            self.module()
-                .func_store
-                .modify(func, fold_fresh_aggregates_in);
-        }
+        let kind = (MachinePassKind::FoldFresh, StepKind::FoldFresh);
+        let module = self.work.module();
+        StepRecorder::run_pass(self.recorder.as_mut(), module, &self.funcs, kind, |func| {
+            fold_fresh_aggregates_in(func);
+        });
         Ok(())
     }
 
@@ -421,26 +433,28 @@ impl EvmPipelineContext<'_> {
     /// only now do they become the memory hash the EVM executes, before
     /// memory planning places the preimages.
     fn run_keccak_words_lowering(&mut self) -> Result<(), String> {
+        let module = self.work.module();
         let mut changed = false;
-        {
-            let module = self.module();
-            for &func in &self.funcs {
-                changed |= module.func_store.modify(func, lower_keccak256_words);
-            }
-        }
+        let kind = (MachinePassKind::KeccakWords, StepKind::KeccakWords);
+        StepRecorder::run_pass(self.recorder.as_mut(), module, &self.funcs, kind, |func| {
+            changed |= lower_keccak256_words(func);
+        });
         let summaries = match self.ptr_escape.take() {
             Some(summaries) if !changed => summaries,
-            _ => compute_ptr_escape_summaries(self.module(), &self.funcs, &self.backend.isa),
+            _ => compute_ptr_escape_summaries(module, &self.funcs, &self.backend.isa),
         };
         // Promoting a malloc to an `alloca` changes its placement, which O0
         // output leaves to lowering.
-        let promoted = self.backend.late_cleanup_profile != LateCleanupProfile::Off
-            && promote_local_mallocs(self.module(), &self.funcs, self.backend, &summaries);
+        let kind = (MachinePassKind::PromoteMallocs, StepKind::PromoteMallocs);
+        let promoted = StepRecorder::run_module_pass(self.recorder.as_mut(), module, kind, || {
+            self.backend.late_cleanup_profile != LateCleanupProfile::Off
+                && promote_local_mallocs(module, &self.funcs, self.backend, &summaries)
+        });
         if changed || promoted {
             self.func_behavior_dirty = true;
         }
         self.ptr_escape = Some(if promoted {
-            compute_ptr_escape_summaries(self.module(), &self.funcs, &self.backend.isa)
+            compute_ptr_escape_summaries(module, &self.funcs, &self.backend.isa)
         } else {
             summaries
         });
@@ -469,9 +483,15 @@ impl EvmPipelineContext<'_> {
     /// removes instructions that move no pointer, so the pointer escape
     /// summaries stay valid.
     fn run_unit_erasure(&mut self) -> Result<(), String> {
-        for &func in &self.funcs {
-            self.module().func_store.modify(func, erase_unit_values);
-        }
+        let kind = (MachinePassKind::UnitErasure, StepKind::UnitErasure);
+        let module = self.work.module();
+        StepRecorder::run_pass(
+            self.recorder.as_mut(),
+            module,
+            &self.funcs,
+            kind,
+            erase_unit_values,
+        );
         Ok(())
     }
 }

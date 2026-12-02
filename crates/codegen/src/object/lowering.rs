@@ -1,8 +1,8 @@
 //! A record of how the EVM backend lowered a section: the IR machine lowering
-//! read and the critical-edge split that made it from the IR pipeline's
-//! output (`SectionLowering::pre_machine_steps`), the machine IR the
-//! section's code is emitted from, each step of the machine stage between
-//! the machine IR lowering built and that one
+//! read and the four IR pipeline passes and the critical-edge split that made
+//! it from the IR before them (`SectionLowering::pre_machine_steps`), the
+//! machine IR the section's code is emitted from, each step of the machine
+//! stage between the machine IR lowering built and that one
 //! (`SectionLowering::machine_steps`), and what connects the machine IR to
 //! the bytes. It is meant for an external checker that validates each
 //! compilation's bytes against its IR.
@@ -43,7 +43,8 @@ use crate::isa::evm::LateCleanupProfile;
 #[derive(Debug, Clone)]
 pub struct SectionLowering {
     /// The section's module after the backend's IR pipeline and its
-    /// critical-edge split: what machine lowering reads.
+    /// critical-edge split: what machine lowering reads. `pre_machine_steps`
+    /// records how the pipeline's last four passes and the split made it.
     pub source_ir: String,
     /// The machine module the section's code is emitted from.
     pub machine_ir: String,
@@ -73,10 +74,13 @@ pub struct SectionLowering {
     pub symbols: Vec<(String, SymbolDef)>,
     /// How the machine stage turned the lowered machine IR into `machine_ir`.
     pub machine_steps: MachineSteps,
-    /// The critical-edge split before machine lowering: `lowered` is each
-    /// function of the section as the IR pipeline left it, and one
-    /// `EdgeSplit` pass of at most one `EdgeSplit` step lists the functions
-    /// the split changed, which then are as `source_ir` writes them.
+    /// The last passes of the IR pipeline and the critical-edge split that
+    /// made `source_ir`: `lowered` is each function of the section just
+    /// before `fold_fresh`, and the passes are always `FoldFresh`,
+    /// `KeccakWords`, `PromoteMallocs`, `UnitErasure` and `EdgeSplit`, in that
+    /// order. Each has no `func_behavior`, and at most one step, of the kind
+    /// that matches it, listing the functions the pass changed with default
+    /// facts. `machine_steps` has none of the first four kinds.
     pub pre_machine_steps: MachineSteps,
 }
 
@@ -88,7 +92,9 @@ pub struct SectionLowering {
 pub struct MachineSteps {
     /// The profile the passes ran under, which decides which of them run.
     pub profile: LateCleanupProfile,
-    /// Every function of the section as lowering built it.
+    /// Every function of the section as the first pass found it: as lowering
+    /// built it, for `machine_steps`, and for `pre_machine_steps`, just before
+    /// `fold_fresh`.
     pub lowered: Vec<FuncSnap>,
     /// The passes in the order they ran. Every function finishes a pass
     /// before any starts the next.
@@ -125,6 +131,10 @@ pub struct FuncSummary {
     pub mutates: bool,
 }
 
+/// The pass of a `MachinePass`. `FoldFresh`, `KeccakWords`, `PromoteMallocs`
+/// and `UnitErasure` are passes of the IR pipeline, and of
+/// `SectionLowering::pre_machine_steps` only; `EdgeSplit` is in both records;
+/// the others are in `machine_steps` only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MachinePassKind {
     CfgCleanup,
@@ -137,6 +147,10 @@ pub enum MachinePassKind {
     LowerSwitches,
     BranchConditions,
     CoalesceCopies,
+    FoldFresh,
+    KeccakWords,
+    PromoteMallocs,
+    UnitErasure,
     EdgeSplit,
 }
 
@@ -152,7 +166,9 @@ pub struct MachineStep {
 /// rounds, `CfgCleanup` and `CfgCleanup`, `Gvn` runs `GvnPrune` and
 /// `GvnRewrite`, and `Adce` runs `Adce` rounds and `CfgCleanup`. A pass of
 /// `ScalarCanonicalize` or `KnownBitsSimplify` runs rounds of its step. A step
-/// of rounds is one round, the same round of each function it lists.
+/// of rounds is one round, the same round of each function it lists. The
+/// passes of `SectionLowering::pre_machine_steps` are of one step of their own
+/// kind each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepKind {
     CfgCleanup,
@@ -167,6 +183,10 @@ pub enum StepKind {
     LowerSwitches,
     BranchConditions,
     CoalesceCopies,
+    FoldFresh,
+    KeccakWords,
+    PromoteMallocs,
+    UnitErasure,
     EdgeSplit,
 }
 

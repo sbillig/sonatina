@@ -3,9 +3,9 @@
 //! names each instruction once and keeps the instruction of each value, the
 //! facts of a step name values of its input and hold of it, the record is the
 //! same in every compilation, and recording it changes no byte. The record of
-//! the critical-edge split before machine lowering
-//! (`SectionLowering::pre_machine_steps`) is one such step, which composes to
-//! the IR machine lowering reads.
+//! the last four passes of the IR pipeline and the critical-edge split before
+//! machine lowering (`SectionLowering::pre_machine_steps`) is five passes of
+//! one such step each, which compose to the IR machine lowering reads.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,6 +27,16 @@ use sonatina_ir::{
     inst::{BinaryInstKind, InstClassKind, UnaryInstKind, evm::EvmMstore8},
 };
 use sonatina_parser::parse_module;
+
+/// The passes of `pre_machine_steps`, in the order they run, with the kind of
+/// the one step each takes.
+const PRE_PASSES: [(MachinePassKind, StepKind); 5] = [
+    (MachinePassKind::FoldFresh, StepKind::FoldFresh),
+    (MachinePassKind::KeccakWords, StepKind::KeccakWords),
+    (MachinePassKind::PromoteMallocs, StepKind::PromoteMallocs),
+    (MachinePassKind::UnitErasure, StepKind::UnitErasure),
+    (MachinePassKind::EdgeSplit, StepKind::EdgeSplit),
+];
 
 fn compile(source: &str, opt: OptLevel, record: bool) -> Option<Vec<ObjectArtifact>> {
     EvmCompile::new(parse_module(source).expect("fixture parses").module)
@@ -506,21 +516,34 @@ fn step_records(artifacts: &[ObjectArtifact]) -> Vec<(&MachineSteps, &MachineSte
 }
 
 /// The steps of `machine_steps` and `pre_machine_steps` compose to the
-/// machine IR and to the source IR; the split is one `EdgeSplit` pass of at
-/// most one `EdgeSplit` step.
+/// machine IR and to the source IR. `pre_machine_steps` is the five passes of
+/// `PRE_PASSES`, each of at most one step of its kind and of no facts, and
+/// `machine_steps` has no pass or step of the first four.
 fn check_lowering(lowering: &SectionLowering) {
     check_steps(&lowering.machine_steps, &lowering.machine_ir);
     check_steps(&lowering.pre_machine_steps, &lowering.source_ir);
-    let [pass] = &lowering.pre_machine_steps.passes[..] else {
-        panic!("the split is not one pass");
-    };
-    assert_eq!(pass.kind, MachinePassKind::EdgeSplit);
-    assert!(pass.steps.len() <= 1);
-    assert!(
-        pass.steps
-            .iter()
-            .all(|step| step.kind == StepKind::EdgeSplit)
+    let passes = &lowering.pre_machine_steps.passes;
+    assert_eq!(
+        passes.iter().map(|pass| pass.kind).collect::<Vec<_>>(),
+        PRE_PASSES.map(|(pass, _)| pass)
     );
+    for (pass, (_, kind)) in passes.iter().zip(PRE_PASSES) {
+        assert!(pass.steps.len() <= 1);
+        for step in &pass.steps {
+            assert_eq!(step.kind, kind);
+            assert!(
+                step.funcs
+                    .iter()
+                    .all(|func| func.facts == StepFacts::default())
+            );
+        }
+    }
+    for pass in &lowering.machine_steps.passes {
+        assert!(!PRE_PASSES[..4].iter().any(|&(kind, _)| kind == pass.kind));
+        for step in &pass.steps {
+            assert!(!PRE_PASSES[..4].iter().any(|&(_, kind)| kind == step.kind));
+        }
+    }
 }
 
 #[dir_test(dir: "$CARGO_MANIFEST_DIR/test_files/evm", glob: "*.sntn")]
@@ -551,6 +574,73 @@ fn machine_steps_compose_to_the_machine_ir(fixture: Fixture<&str>) {
             "{opt:?}: the record differs between compilations"
         );
     }
+}
+
+/// The lowering of the one section of `source`, compiled with the record, whose
+/// bytes are those of the compilation without it.
+fn recorded_lowering(source: &str, opt: OptLevel) -> SectionLowering {
+    let plain = compile(source, opt, false).expect("fixture compiles");
+    let recorded = compile(source, opt, true).expect("fixture compiles");
+    let section = recorded[0].sections.values().next().unwrap();
+    assert_eq!(
+        plain[0].sections.values().next().unwrap().bytes,
+        section.bytes,
+        "{opt:?}"
+    );
+    let lowering = section.lowering.clone().unwrap();
+    check_lowering(&lowering);
+    lowering
+}
+
+/// The functions each pass of `pre_machine_steps` lists.
+fn pre_changes(lowering: &SectionLowering) -> Vec<(MachinePassKind, Vec<&str>)> {
+    lowering
+        .pre_machine_steps
+        .passes
+        .iter()
+        .map(|pass| {
+            let funcs = pass.steps.iter().flat_map(|step| &step.funcs);
+            (
+                pass.kind,
+                funcs.map(|func| func.out.func.as_str()).collect(),
+            )
+        })
+        .collect()
+}
+
+/// `pre_changes` of a lowering in which only `pass` lists some functions.
+fn only_changes<'a>(
+    pass: MachinePassKind,
+    funcs: &[&'a str],
+) -> Vec<(MachinePassKind, Vec<&'a str>)> {
+    PRE_PASSES
+        .map(|(kind, _)| {
+            let funcs = if kind == pass {
+                funcs.to_vec()
+            } else {
+                Vec::new()
+            };
+            (kind, funcs)
+        })
+        .to_vec()
+}
+
+/// The text of `func` just before `pass` of `pre_machine_steps` and after it,
+/// where no other pass lists `func`.
+fn pass_texts<'a>(
+    lowering: &'a SectionLowering,
+    pass: MachinePassKind,
+    func: &str,
+) -> (&'a str, &'a str) {
+    let steps = &lowering.pre_machine_steps;
+    let before = steps.lowered.iter().find(|snap| snap.func == func).unwrap();
+    let pass = steps.passes.iter().find(|p| p.kind == pass).unwrap();
+    let after = pass.steps[0]
+        .funcs
+        .iter()
+        .find(|step| step.out.func == func)
+        .unwrap();
+    (&before.text, &after.out.text)
 }
 
 /// The edge `block0 -> block2` of `%f` is critical, so the split before
@@ -594,27 +684,156 @@ object @Contract {
   }
 }
 "#;
-    let plain = compile(source, OptLevel::O0, false).expect("fixture compiles");
-    let recorded = compile(source, OptLevel::O0, true).expect("fixture compiles");
-    let section = recorded[0].sections.values().next().unwrap();
+    let lowering = recorded_lowering(source, OptLevel::O0);
     assert_eq!(
-        plain[0].sections.values().next().unwrap().bytes,
-        section.bytes
+        pre_changes(&lowering),
+        only_changes(MachinePassKind::EdgeSplit, &["f"])
     );
-    let lowering = section.lowering.as_ref().unwrap();
-    check_lowering(lowering);
     let steps = &lowering.pre_machine_steps;
-    let [step] = &steps.passes[0].steps[..] else {
-        panic!("the split changed nothing");
-    };
-    let names: Vec<_> = step
-        .funcs
-        .iter()
-        .map(|func| func.out.func.as_str())
-        .collect();
-    assert_eq!(names, ["f"]);
     let lowered = steps.lowered.iter().find(|snap| snap.func == "f").unwrap();
-    assert_eq!(step.funcs[0].out.insts.len(), lowered.insts.len() + 1);
+    assert_eq!(
+        steps.passes[4].steps[0].funcs[0].out.insts.len(),
+        lowered.insts.len() + 1
+    );
+}
+
+/// `%f` has a unit `phi`, `mload` and `mstore`, which only `unit_erasure`
+/// removes. Its edges are not critical, so nothing else lists it.
+#[test]
+fn pre_machine_steps_list_the_unit_erasure() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+
+func private %f(v0.i256) -> i256 {
+    block0:
+        jump block1;
+
+    block1:
+        v1.unit = phi (zero.unit block0) (v3 block2);
+        v2.i1 = lt v0 2.i256;
+        br v2 block2 block3;
+
+    block2:
+        v3.unit = mload 0.i32 unit;
+        jump block1;
+
+    block3:
+        mstore 0.i32 v1 unit;
+        return v0;
+}
+
+func public %entry() {
+    block0:
+        v0.i256 = evm_calldata_load 0.i32;
+        v1.i256 = call %f v0;
+        mstore 0.i256 v1 i256;
+        evm_return 0.i256 32.i256;
+}
+
+object @Contract {
+  section runtime {
+    entry %entry;
+  }
+}
+"#;
+    let lowering = recorded_lowering(source, OptLevel::O0);
+    assert_eq!(
+        pre_changes(&lowering),
+        only_changes(MachinePassKind::UnitErasure, &["f"])
+    );
+    let (before, after) = pass_texts(&lowering, MachinePassKind::UnitErasure, "f");
+    assert!(before.contains("v1.unit = phi "), "{before}");
+    assert!(before.contains("= mload 0.i256 unit;"), "{before}");
+    assert!(before.contains("mstore 0.i256 v1 unit;"), "{before}");
+    assert!(!after.contains("unit"), "{after}");
+}
+
+/// `%entry` hashes words, which only `keccak_words` turns into a hash of
+/// memory.
+#[test]
+fn pre_machine_steps_list_the_keccak_words() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+
+func public %entry() {
+    block0:
+        v0.i256 = evm_calldata_load 0.i32;
+        v1.i256 = evm_keccak256_words v0 v0;
+        mstore 0.i32 v1 i256;
+        evm_return 0.i32 32.i32;
+}
+
+object @Contract {
+  section runtime {
+    entry %entry;
+  }
+}
+"#;
+    for opt in [OptLevel::O0, OptLevel::O1, OptLevel::Os, OptLevel::O2] {
+        let lowering = recorded_lowering(source, opt);
+        assert_eq!(
+            pre_changes(&lowering),
+            only_changes(MachinePassKind::KeccakWords, &["entry"]),
+            "{opt:?}"
+        );
+        let (before, after) = pass_texts(&lowering, MachinePassKind::KeccakWords, "entry");
+        assert_eq!(before.matches("evm_keccak256_words").count(), 1);
+        assert!(!after.contains("evm_keccak256_words"), "{after}");
+        assert!(after.contains("= alloca ") && after.contains("= evm_keccak256 "));
+    }
+}
+
+/// `%entry`'s first buffer is private and runs once, so `promote_mallocs`
+/// turns it into an `alloca` where the backend cleans up late, and not at O0.
+#[test]
+fn pre_machine_steps_list_the_promoted_malloc() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+
+func inline(never) private %note() {
+    block0:
+        evm_sstore 0.i256 1.i256;
+        return;
+}
+
+func public %entry() {
+    block0:
+        v1.*i256 = evm_malloc 32.i256;
+        mstore v1 7.i256 i256;
+        call %note;
+        v2.i256 = mload v1 i256;
+        v3.*i256 = evm_malloc 64.i256;
+        v4.i256 = ptr_to_int v3 i256;
+        mstore v3 v4 i256;
+        v5.i256 = mload v3 i256;
+        v6.i256 = add v2 v5;
+        mstore 0.i256 v6 i256;
+        evm_return 0.i256 32.i256;
+}
+
+object @Promote {
+  section runtime {
+    entry %entry;
+  }
+}
+"#;
+    let lowering = recorded_lowering(source, OptLevel::O0);
+    assert_eq!(
+        pre_changes(&lowering),
+        only_changes(MachinePassKind::PromoteMallocs, &[])
+    );
+    for opt in [OptLevel::O1, OptLevel::Os, OptLevel::O2] {
+        let lowering = recorded_lowering(source, opt);
+        assert_eq!(
+            pre_changes(&lowering),
+            only_changes(MachinePassKind::PromoteMallocs, &["entry"]),
+            "{opt:?}"
+        );
+        let (before, after) = pass_texts(&lowering, MachinePassKind::PromoteMallocs, "entry");
+        assert_eq!(before.matches("= evm_malloc ").count(), 2, "{opt:?}");
+        assert_eq!(after.matches("= evm_malloc ").count(), 1, "{opt:?}");
+        assert!(after.contains("= alloca "), "{opt:?}");
+    }
 }
 
 /// `check_demanded` on the function `machine_steps_record_demanded_bits_of_dropped_mask`

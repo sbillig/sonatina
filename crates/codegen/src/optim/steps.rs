@@ -118,8 +118,17 @@ impl StepRecorder {
     }
 
     /// Starts the pass `kind` over `module`: the log of each function, in
-    /// the section's order.
+    /// the section's order. Nothing else changes a function between passes,
+    /// or a step would take the change for its own.
     pub(crate) fn begin_pass(&mut self, module: &Module, kind: MachinePassKind) -> Vec<StepLog> {
+        debug_assert!(
+            self.current.iter().all(|snap| {
+                module.func_store.view(snap.func_ref, |function| {
+                    FuncSnap::capture(snap.func_ref, function) == *snap
+                })
+            }),
+            "{kind:?}: a function changed outside the recorded passes"
+        );
         // The passes that read function effects, of calls in particular.
         let reads_behavior = matches!(
             kind,
@@ -166,33 +175,42 @@ impl StepRecorder {
         });
     }
 
+    /// Runs `run`, which changes functions of `module`, recorded, if
+    /// `recorder` records, as the pass `kind` of one step of kind `step`.
+    pub(crate) fn run_module_pass<R>(
+        recorder: Option<&mut Self>,
+        module: &Module,
+        (kind, step): (MachinePassKind, StepKind),
+        run: impl FnOnce() -> R,
+    ) -> R {
+        let Some(recorder) = recorder else {
+            return run();
+        };
+        let mut logs = recorder.begin_pass(module, kind);
+        let result = run();
+        for log in &mut logs {
+            module.func_store.view(log.snap.func_ref, |function| {
+                StepLog::step(&mut Some(&mut *log), 0, step, function, None);
+            });
+        }
+        recorder.end_pass(logs);
+        result
+    }
+
     /// Runs `run` on each of `funcs` of `module` in turn, recorded, if
     /// `recorder` records, as the pass `kind` of one step of kind `step`.
     pub(crate) fn run_pass(
         recorder: Option<&mut Self>,
         module: &Module,
         funcs: &[FuncRef],
-        (kind, step): (MachinePassKind, StepKind),
-        run: impl Fn(&mut Function),
+        kind: (MachinePassKind, StepKind),
+        mut run: impl FnMut(&mut Function),
     ) {
-        let Some(recorder) = recorder else {
+        Self::run_module_pass(recorder, module, kind, || {
             for &func in funcs {
-                module.func_store.modify(func, &run);
+                module.func_store.modify(func, &mut run);
             }
-            return;
-        };
-        let logs = recorder
-            .begin_pass(module, kind)
-            .into_iter()
-            .map(|mut log| {
-                module.func_store.modify(log.snap.func_ref, |function| {
-                    run(function);
-                    StepLog::step(&mut Some(&mut log), 0, step, function, None);
-                });
-                log
-            })
-            .collect();
-        recorder.end_pass(logs);
+        });
     }
 }
 
