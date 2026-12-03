@@ -2454,9 +2454,10 @@ object @Contract {
 }
 
 /// `%entry` returns a word it stored in an allocation of 32 bytes: the raw
-/// memory cleanup stores it at 0 instead, and leaves the allocation and the
-/// address cast of it, which nothing uses now, to the two passes after: the cast
-/// goes with the dead code, the allocation with the load-store pass.
+/// memory cleanup returns the word by `evm_return_word` instead, and leaves the
+/// allocation and the address cast of it, which nothing uses now, to the two
+/// passes after: the cast goes with the dead code, the allocation with the
+/// load-store pass.
 #[test]
 fn pre_machine_steps_list_the_reuse_of_terminal_word_buffers() {
     let source = r#"
@@ -2504,8 +2505,11 @@ object @Contract {
             after.contains("evm_malloc 32") && after.contains(cast),
             "{after}"
         );
-        assert!(after.contains("mstore 0.i256 v0 i256;"), "{after}");
-        assert!(after.contains("evm_return 0.i256 32.i256;"), "{after}");
+        assert!(after.contains("evm_return_word v0;"), "{after}");
+        assert!(
+            !after.contains("mstore") && !after.contains("evm_return v"),
+            "{after}"
+        );
         let passes = &lowering.pre_machine_steps.passes;
         assert!(!text_before_at(&lowering, 65, "entry").contains(cast));
         assert!(text_before_at(&lowering, 65, "entry").contains("evm_malloc 32"));

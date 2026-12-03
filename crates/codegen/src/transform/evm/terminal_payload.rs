@@ -3,7 +3,7 @@ use sonatina_ir::{
     inst::{
         data::Mstore,
         downcast,
-        evm::{EvmMalloc, EvmReturn, EvmRevert},
+        evm::{EvmMalloc, EvmReturn, EvmReturnWord, EvmRevert, EvmRevertBareWord},
     },
     isa::{Isa, evm::Evm},
 };
@@ -11,8 +11,11 @@ use sonatina_ir::{
 use crate::analysis::memory_access::MemoryAccessAnalysis;
 
 /// A final word store followed immediately by returning that word needs no
-/// surviving allocation. Reuse low memory after the value has been computed;
-/// the existing terminal-payload and fixed-write rules protect backend spills.
+/// surviving allocation: `p = evm_malloc 32; mstore p v; evm_return p 32`
+/// becomes `evm_return_word v` (`evm_revert_bare_word v` for a revert), which
+/// names no memory. Machine lowering writes the word at address 0 and returns
+/// it, as the pair did. The allocation, and the address cast of it that the
+/// store and the terminal used, are left dead for later passes.
 pub(crate) fn reuse_terminal_word_buffers(function: &mut Function) -> bool {
     let is = Evm::new(function.ctx().triple).inst_set();
     let mut analysis = MemoryAccessAnalysis::new();
@@ -57,19 +60,17 @@ pub(crate) fn reuse_terminal_word_buffers(function: &mut Function) -> bool {
         {
             continue;
         }
-        let zero = function.dfg.make_imm_value(I256::zero());
-        function
-            .dfg
-            .replace_inst(store, Box::new(Mstore::new(is, zero, value, Type::I256)));
         if revert {
             function
                 .dfg
-                .replace_inst(terminal, Box::new(EvmRevert::new(is, zero, len)));
+                .replace_inst(terminal, Box::new(EvmRevertBareWord::new(is, value)));
         } else {
             function
                 .dfg
-                .replace_inst(terminal, Box::new(EvmReturn::new(is, zero, len)));
+                .replace_inst(terminal, Box::new(EvmReturnWord::new(is, value)));
         }
+        function.layout.remove_inst(store);
+        function.erase_inst(store);
         changed = true;
     }
     changed
@@ -86,25 +87,33 @@ mod tests {
     #[test]
     fn terminal_word_buffers_require_an_exact_fully_written_allocation() {
         for (allocation, body, changed) in [
-            ("32", "mstore v1 v0 i256; evm_return v1 32.i256;", true),
-            ("32", "mstore v1 v0 i256; evm_revert v1 32.i256;", true),
-            ("64", "mstore v1 v0 i256; evm_return v1 64.i256;", false),
+            (
+                "32",
+                "mstore v1 v0 i256; evm_return v1 32.i256;",
+                Some("evm_return_word"),
+            ),
+            (
+                "32",
+                "mstore v1 v0 i256; evm_revert v1 32.i256;",
+                Some("evm_revert_bare_word"),
+            ),
+            ("64", "mstore v1 v0 i256; evm_return v1 64.i256;", None),
             (
                 "32",
                 "v2.i8 = trunc v0 i8; mstore v1 v2 i8; evm_return v1 32.i256;",
-                false,
+                None,
             ),
             (
                 "64",
                 "mstore v1 v0 i256; v2.i256 = add v1 32.i256; evm_return v2 32.i256;",
-                false,
+                None,
             ),
             (
                 "32",
                 "mstore v1 v0 i256; v2.i256 = mload 0.i256 i256; mstore 64.i256 v2 i256; evm_return v1 32.i256;",
-                false,
+                None,
             ),
-            ("32", "mstore v0 7.i256 i256; evm_return v0 32.i256;", false),
+            ("32", "mstore v0 7.i256 i256; evm_return v0 32.i256;", None),
         ] {
             let body = body.replace("; ", ";\n");
             let source = format!(
@@ -116,10 +125,15 @@ mod tests {
             let func = module.funcs()[0];
             module.func_store.modify(func, |function| {
                 let before = FuncWriter::new(func, function).dump_string();
-                assert_eq!(reuse_terminal_word_buffers(function), changed, "{source}");
+                assert_eq!(
+                    reuse_terminal_word_buffers(function),
+                    changed.is_some(),
+                    "{source}"
+                );
                 let after = FuncWriter::new(func, function).dump_string();
-                if changed {
-                    assert!(after.contains("mstore 0.i256 v0 i256;"), "{after}");
+                if let Some(terminal) = changed {
+                    assert!(after.contains(&format!("{terminal} v0;")), "{after}");
+                    assert!(!after.contains("mstore"), "{after}");
                 } else {
                     assert_eq!(before, after);
                 }
