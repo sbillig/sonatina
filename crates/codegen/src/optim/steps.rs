@@ -117,6 +117,10 @@ fn reads_behavior(kind: MachinePassKind) -> bool {
             | MachinePassKind::EvmLegalizeCfgCleanup
             | MachinePassKind::PostEvmLegalizeCfgCleanup
             | MachinePassKind::MemCleanup
+            | MachinePassKind::DeadAllocaTrees
+            | MachinePassKind::DeadArgElim
+            | MachinePassKind::Licm
+            | MachinePassKind::LoadStore
     )
 }
 
@@ -470,6 +474,14 @@ impl From<Pass> for MachinePassKind {
             Pass::Sccp => Self::Sccp,
             Pass::Gvn => Self::Gvn,
             Pass::Adce => Self::Adce,
+            Pass::AggregateCombine => Self::AggregateCombine,
+            Pass::AggregateScalarize => Self::AggregateScalarize,
+            Pass::Licm => Self::Licm,
+            Pass::LoadStore => Self::LoadStore,
+            Pass::CheckedArithElim => Self::CheckedArithElim,
+            Pass::MergeIndexChecks => Self::MergeIndexChecks,
+            Pass::RangeBranchSimplify => Self::RangeBranchSimplify,
+            Pass::LoopStrengthReduce => Self::LoopStrengthReduce,
             _ => unreachable!("{pass:?} reports no steps"),
         }
     }
@@ -523,6 +535,82 @@ func public %f(v0.i256) -> i256 {
         let steps = recorder.finish(LateCleanupProfile::Speed);
         let kinds: Vec<_> = steps.passes[0].steps.iter().map(|step| step.kind).collect();
         assert_eq!(kinds, [StepKind::SccpPrune, StepKind::CfgCleanup]);
+    }
+
+    /// The passes of the rounds of the cleanups of the EVM pipeline that took no
+    /// steps in the machine stage record a step of the kind of the pass on the
+    /// module of the fixture the pass is tested with, where it changes something.
+    #[test]
+    fn the_passes_of_the_cleanups_record_a_step_of_their_kind() {
+        macro_rules! fixture {
+            ($path:literal) => {
+                include_str!(concat!("../../../filecheck/fixtures/", $path))
+            };
+        }
+        for (pass, kinds, source) in [
+            (
+                Pass::AggregateCombine,
+                &[StepKind::AggregateCombine][..],
+                fixture!("aggregate_combine/basic.sntn"),
+            ),
+            (
+                Pass::AggregateScalarize,
+                &[StepKind::AggregateScalarize],
+                fixture!("aggregate_scalarize/basic.sntn"),
+            ),
+            (
+                Pass::LoadStore,
+                &[StepKind::LoadStore],
+                fixture!("load_store/surface_behavior.sntn"),
+            ),
+            (
+                Pass::Licm,
+                &[StepKind::Licm, StepKind::CfgCleanup],
+                fixture!("licm/basic.sntn"),
+            ),
+            (
+                Pass::CheckedArithElim,
+                &[StepKind::CheckedArithElim],
+                fixture!("checked_arith_elim/checked_ops.sntn"),
+            ),
+            (
+                Pass::MergeIndexChecks,
+                &[StepKind::MergeIndexChecks],
+                fixture!("merge_index_checks/consecutive_indexes.sntn"),
+            ),
+            (
+                Pass::RangeBranchSimplify,
+                &[StepKind::RangeBranchSimplify],
+                fixture!("range_branch_simplify/basic.sntn"),
+            ),
+            (
+                Pass::LoopStrengthReduce,
+                &[StepKind::LoopStrengthReduce],
+                fixture!("loop_strength_reduce/forward_gep.sntn"),
+            ),
+        ] {
+            let parsed = parse_module(source).unwrap();
+            let funcs = parsed.module.funcs();
+            let mut recorder = StepRecorder::new(&parsed.module, &funcs);
+            run_function_pass_round(
+                &parsed.module,
+                &[pass],
+                &mut true,
+                Some(&funcs),
+                Some(&mut recorder),
+            );
+            let steps = recorder.finish(LateCleanupProfile::Speed);
+            let recorded = &steps.passes[0];
+            assert_eq!(recorded.kind, pass.into(), "{pass:?}");
+            assert_eq!(
+                recorded.steps.first().map(|step| step.kind),
+                Some(kinds[0]),
+                "{pass:?}"
+            );
+            for step in &recorded.steps {
+                assert!(kinds.contains(&step.kind), "{pass:?}: {:?}", step.kind);
+            }
+        }
     }
 
     const TWO_FUNCS: &str = r#"

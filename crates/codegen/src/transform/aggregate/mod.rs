@@ -42,9 +42,8 @@ pub use fresh::{
     MAX_UNWRITTEN_FIELDS, check_fresh_aggregates_folded, check_module_fresh_aggregates_folded,
     fold_fresh_aggregates, is_fresh_insert,
 };
-pub use legalize::{
-    AggregateLowerToMemoryLegalize, assert_aggregate_legalized, cleanup_dead_aggregate_alloca_trees,
-};
+pub(crate) use legalize::cleanup_dead_aggregate_alloca_trees;
+pub use legalize::{AggregateLowerToMemoryLegalize, assert_aggregate_legalized};
 pub use object::ObjectLowerToMemory;
 pub use object_abi::ObjectReturnOutParam;
 pub(crate) use object_access::{MemoryReach, RawObjectAccesses};

@@ -11,7 +11,7 @@ use crate::{
         dead_ret::{DeadRetElimConfig, run_dead_ret_elim},
         forwarded_ret::{ForwardedRetElimConfig, run_forwarded_ret_elim},
         pipeline::{Pass, run_function_pass_round},
-        steps::StepRecorder,
+        steps::{StepLog, StepRecorder},
         uniform_const_arg::run_uniform_const_arg_binding,
     },
     transform::{
@@ -32,6 +32,68 @@ use super::{
     EvmBackend, LateCleanupProfile, PtrEscapeSummaries, collect_unsupported_evm_calls,
     compute_ptr_escape_summaries, promote_local_mallocs, validate_supported_lowering_ir,
 };
+
+/// The rounds of passes of the cleanup of the aggregates after the legalization
+/// and of the raw memory cleanup: each slot is recorded as a pass, of the kind
+/// of the pass it runs, and so is each pass between them.
+const AGGREGATE_ROUND: [Pass; 3] = [
+    Pass::CfgCleanup,
+    Pass::AggregateCombine,
+    Pass::AggregateScalarize,
+];
+const SCALAR_ROUND: [Pass; 5] = [
+    Pass::CfgCleanup,
+    Pass::ScalarCanonicalize,
+    Pass::KnownBitsSimplify,
+    Pass::Sccp,
+    Pass::CfgCleanup,
+];
+const SIGNATURE_PASSES: [MachinePassKind; 5] = [
+    MachinePassKind::UniformConstArg,
+    MachinePassKind::DeadArgElim,
+    MachinePassKind::ForwardedRetElim,
+    MachinePassKind::DeadRetElim,
+    MachinePassKind::DeadArgElim,
+];
+const FINAL_ROUND: [Pass; 8] = [
+    Pass::CfgCleanup,
+    Pass::BranchCanonicalize,
+    Pass::LoadStore,
+    Pass::ScalarCanonicalize,
+    Pass::KnownBitsSimplify,
+    Pass::Sccp,
+    Pass::BranchCanonicalize,
+    Pass::CfgCleanup,
+];
+const RAW_FIRST_ROUND: [Pass; 6] = [
+    Pass::CfgCleanup,
+    Pass::BranchCanonicalize,
+    Pass::ScalarCanonicalize,
+    Pass::Gvn,
+    Pass::Licm,
+    Pass::CfgCleanup,
+];
+const RAW_SECOND_ROUND: [Pass; 12] = [
+    Pass::BranchCanonicalize,
+    Pass::LoadStore,
+    Pass::CheckedArithElim,
+    Pass::MergeIndexChecks,
+    Pass::RangeBranchSimplify,
+    Pass::Sccp,
+    Pass::LoopStrengthReduce,
+    Pass::ScalarCanonicalize,
+    Pass::LoadStore,
+    Pass::Sccp,
+    Pass::BranchCanonicalize,
+    Pass::CfgCleanup,
+];
+const TERMINAL_PAYLOAD_ROUND: [Pass; 2] = [Pass::Sccp, Pass::LoadStore];
+const CONSTREF_ROUND: [Pass; 2] = [Pass::Sccp, Pass::CfgCleanup];
+
+/// The passes of `passes`, as passes of the record.
+fn kinds_of(passes: &[Pass]) -> impl Iterator<Item = MachinePassKind> + '_ {
+    passes.iter().map(|&pass| pass.into())
+}
 
 pub(crate) struct EvmPipelineArtifacts {
     pub(crate) funcs: Vec<FuncRef>,
@@ -112,23 +174,21 @@ impl<'a> EvmPipeline<'a> {
             "mandatory",
             EvmPipelineContext::run_object_abi_and_type_lowering,
         )?;
-        ctx.record_pass(
-            (
-                MachinePassKind::AggregateCleanup,
-                Some(StepKind::AggregateCleanup),
-            ),
-            |ctx| {
-                if optional_cleanup {
-                    ctx.run_phase(
-                        "aggregate_cleanup",
-                        "optional",
-                        EvmPipelineContext::run_aggregate_cleanup,
-                    )
-                } else {
-                    Ok(())
-                }
-            },
-        )?;
+        // The passes are recorded, empty, where the phase does not run.
+        if optional_cleanup {
+            ctx.run_phase(
+                "aggregate_cleanup",
+                "optional",
+                EvmPipelineContext::run_aggregate_cleanup,
+            )?;
+        } else {
+            ctx.record_empty_passes(
+                kinds_of(&AGGREGATE_ROUND)
+                    .chain(kinds_of(&SCALAR_ROUND))
+                    .chain(SIGNATURE_PASSES)
+                    .chain(kinds_of(&FINAL_ROUND)),
+            );
+        }
         ctx.run_phase(
             "validate_lowering_ir",
             "mandatory",
@@ -139,24 +199,23 @@ impl<'a> EvmPipeline<'a> {
             "mandatory",
             EvmPipelineContext::run_memory_legalization,
         )?;
-        // The pass is recorded, empty, where the phase does not run.
-        let kind = (
-            MachinePassKind::RawMemoryCleanup,
-            StepKind::RawMemoryCleanup,
-        );
-        let mut recorder = ctx.recorder.take();
-        StepRecorder::run_module_pass(recorder.as_mut(), work.module(), kind, || {
-            if optional_cleanup {
-                ctx.run_phase(
-                    "raw_memory_cleanup",
-                    "optional",
-                    EvmPipelineContext::run_raw_memory_cleanup,
-                )
-            } else {
-                Ok(())
-            }
-        })?;
-        ctx.recorder = recorder;
+        if optional_cleanup {
+            ctx.run_phase(
+                "raw_memory_cleanup",
+                "optional",
+                EvmPipelineContext::run_raw_memory_cleanup,
+            )?;
+        } else {
+            ctx.record_empty_passes(
+                kinds_of(&RAW_FIRST_ROUND)
+                    .chain(kinds_of(&RAW_SECOND_ROUND))
+                    .chain([
+                        MachinePassKind::DeadAllocaTrees,
+                        MachinePassKind::ReuseTerminalWordBuffers,
+                    ])
+                    .chain(kinds_of(&TERMINAL_PAYLOAD_ROUND)),
+            );
+        }
         ctx.run_phase(
             "fold_fresh_aggregates",
             "mandatory",
@@ -217,7 +276,26 @@ impl EvmPipelineContext<'_> {
     /// functions, which `self.funcs` is afterwards.
     fn record_pass<R>(
         &mut self,
+        pass: (MachinePassKind, Option<StepKind>),
+        run: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.record_module_pass(pass, true, run)
+    }
+
+    /// `record_pass` for a pass that adds functions or leaves some for a prune, so
+    /// that `self.funcs` is not the set of the functions of the module until it.
+    fn record_pass_before_prune<R>(
+        &mut self,
+        pass: (MachinePassKind, Option<StepKind>),
+        run: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.record_module_pass(pass, false, run)
+    }
+
+    fn record_module_pass<R>(
+        &mut self,
         (kind, step): (MachinePassKind, Option<StepKind>),
+        funcs_known: bool,
         run: impl FnOnce(&mut Self) -> R,
     ) -> R {
         let Some(mut recorder) = self.recorder.take() else {
@@ -225,9 +303,20 @@ impl EvmPipelineContext<'_> {
         };
         recorder.begin_module_pass(self.module(), kind);
         let result = run(self);
-        recorder.end_module_pass(self.module(), step, Some(&self.funcs));
+        let order = funcs_known.then_some(self.funcs.as_slice());
+        recorder.end_module_pass(self.module(), step, order);
         self.recorder = Some(recorder);
         result
+    }
+
+    /// Records the passes `kinds` as passes that did not run.
+    fn record_empty_passes(&mut self, kinds: impl IntoIterator<Item = MachinePassKind>) {
+        let module = self.work.module();
+        if let Some(recorder) = &mut self.recorder {
+            for kind in kinds {
+                recorder.record_empty_pass(module, kind);
+            }
+        }
     }
 
     fn run_pass_round(&mut self, mode: &'static str, passes: &[Pass]) {
@@ -242,7 +331,7 @@ impl EvmPipelineContext<'_> {
             passes,
             &mut self.func_behavior_dirty,
             Some(self.funcs.as_slice()),
-            None,
+            self.recorder.as_mut(),
         );
     }
 
@@ -269,24 +358,42 @@ impl EvmPipelineContext<'_> {
     }
 
     fn run_const_lowering(&mut self) -> Result<(), String> {
-        // Specializing clones functions, which O0 output leaves out.
-        self.record_pass(
-            (
-                MachinePassKind::ConstrefSpecialize,
-                Some(StepKind::ConstrefSpecialize),
-            ),
-            |ctx| {
-                if ctx.backend.late_cleanup_profile != LateCleanupProfile::Off
-                    && specialize_private_constrefs(ctx.module(), &ctx.funcs).changed
-                {
-                    run_dead_arg_elim(ctx.module(), &ctx.roots, DeadArgElimConfig::default());
-                    ctx.refresh_section_funcs();
-                    ctx.func_behavior_dirty = true;
-                    ctx.run_pass_round("constref_specialize", &[Pass::Sccp, Pass::CfgCleanup]);
-                    ctx.refresh_section_funcs();
-                }
-            },
-        );
+        // Specializing clones functions, which O0 output leaves out. What follows it
+        // runs only if it changed something; the passes are recorded, empty, where
+        // they do not run.
+        let specialize = self.backend.late_cleanup_profile != LateCleanupProfile::Off;
+        let specialized = specialize
+            && self.record_pass_before_prune(
+                (
+                    MachinePassKind::ConstrefSpecialize,
+                    Some(StepKind::ConstrefSpecialize),
+                ),
+                |ctx| specialize_private_constrefs(ctx.module(), &ctx.funcs).changed,
+            );
+        if !specialize {
+            self.record_empty_passes([MachinePassKind::ConstrefSpecialize]);
+        }
+        if specialized {
+            self.record_pass_before_prune(
+                (MachinePassKind::DeadArgElim, Some(StepKind::DeadArgElim)),
+                |ctx| run_dead_arg_elim(ctx.module(), &ctx.roots, DeadArgElimConfig::default()),
+            );
+            self.record_pass((MachinePassKind::PruneFuncs, None), |ctx| {
+                ctx.refresh_section_funcs()
+            });
+            self.func_behavior_dirty = true;
+            self.run_pass_round("constref_specialize", &CONSTREF_ROUND);
+            self.record_pass((MachinePassKind::PruneFuncs, None), |ctx| {
+                ctx.refresh_section_funcs()
+            });
+        } else {
+            self.record_empty_passes(
+                [MachinePassKind::DeadArgElim, MachinePassKind::PruneFuncs]
+                    .into_iter()
+                    .chain(kinds_of(&CONSTREF_ROUND))
+                    .chain([MachinePassKind::PruneFuncs]),
+            );
+        }
         self.record_pass(
             (MachinePassKind::ConstData, Some(StepKind::ConstData)),
             |ctx| ConstDataLower::default().run(ctx.module()),
@@ -330,64 +437,45 @@ impl EvmPipelineContext<'_> {
     }
 
     fn run_aggregate_cleanup(&mut self) -> Result<(), String> {
-        self.run_pass_round(
-            "aggregate_cleanup",
-            &[
-                Pass::CfgCleanup,
-                Pass::AggregateCombine,
-                Pass::AggregateScalarize,
-            ],
+        self.run_pass_round("aggregate_cleanup", &AGGREGATE_ROUND);
+        self.run_pass_round("uniform_const_arg_canonicalize", &SCALAR_ROUND);
+        self.record_pass(
+            (
+                MachinePassKind::UniformConstArg,
+                Some(StepKind::UniformConstArg),
+            ),
+            |ctx| run_uniform_const_arg_binding(ctx.module(), &ctx.funcs),
         );
-        self.run_pass_round(
-            "uniform_const_arg_canonicalize",
-            &[
-                Pass::CfgCleanup,
-                Pass::ScalarCanonicalize,
-                Pass::KnownBitsSimplify,
-                Pass::Sccp,
-                Pass::CfgCleanup,
-            ],
-        );
-        run_uniform_const_arg_binding(self.work.module(), &self.funcs);
-        run_dead_arg_elim(
-            self.work.module(),
-            &self.roots,
-            DeadArgElimConfig::default(),
+        self.record_pass(
+            (MachinePassKind::DeadArgElim, Some(StepKind::DeadArgElim)),
+            |ctx| run_dead_arg_elim(ctx.module(), &ctx.roots, DeadArgElimConfig::default()),
         );
         // Return lanes that only echo an argument, or that no caller reads, are
         // the result-side twin of dead arguments. Dropping them can leave
         // arguments dead again, so dead-argument elimination runs once more.
-        let forwarded = run_forwarded_ret_elim(
-            self.work.module(),
-            &self.roots,
-            ForwardedRetElimConfig::default(),
+        let forwarded = self.record_pass(
+            (
+                MachinePassKind::ForwardedRetElim,
+                Some(StepKind::ForwardedRetElim),
+            ),
+            |ctx| {
+                run_forwarded_ret_elim(ctx.module(), &ctx.roots, ForwardedRetElimConfig::default())
+            },
         );
-        let dead = run_dead_ret_elim(
-            self.work.module(),
-            &self.roots,
-            DeadRetElimConfig::default(),
+        let dead = self.record_pass(
+            (MachinePassKind::DeadRetElim, Some(StepKind::DeadRetElim)),
+            |ctx| run_dead_ret_elim(ctx.module(), &ctx.roots, DeadRetElimConfig::default()),
         );
         if forwarded.removed_rets + dead.removed_rets > 0 {
-            run_dead_arg_elim(
-                self.work.module(),
-                &self.roots,
-                DeadArgElimConfig::default(),
+            self.record_pass(
+                (MachinePassKind::DeadArgElim, Some(StepKind::DeadArgElim)),
+                |ctx| run_dead_arg_elim(ctx.module(), &ctx.roots, DeadArgElimConfig::default()),
             );
+        } else {
+            self.record_empty_passes([MachinePassKind::DeadArgElim]);
         }
         self.func_behavior_dirty = true;
-        self.run_pass_round(
-            "default",
-            &[
-                Pass::CfgCleanup,
-                Pass::BranchCanonicalize,
-                Pass::LoadStore,
-                Pass::ScalarCanonicalize,
-                Pass::KnownBitsSimplify,
-                Pass::Sccp,
-                Pass::BranchCanonicalize,
-                Pass::CfgCleanup,
-            ],
-        );
+        self.run_pass_round("default", &FINAL_ROUND);
         Ok(())
     }
 
@@ -447,59 +535,53 @@ impl EvmPipelineContext<'_> {
     }
 
     fn run_raw_memory_cleanup(&mut self) -> Result<(), String> {
-        self.run_pass_round(
-            "default",
-            &[
-                Pass::CfgCleanup,
-                Pass::BranchCanonicalize,
-                Pass::ScalarCanonicalize,
-                Pass::Gvn,
-                Pass::Licm,
-                Pass::CfgCleanup,
-            ],
-        );
-        self.run_pass_round(
-            "default",
-            &[
-                Pass::BranchCanonicalize,
-                Pass::LoadStore,
-                Pass::CheckedArithElim,
-                Pass::MergeIndexChecks,
-                Pass::RangeBranchSimplify,
-                Pass::Sccp,
-                Pass::LoopStrengthReduce,
-                Pass::ScalarCanonicalize,
-                Pass::LoadStore,
-                Pass::Sccp,
-                Pass::BranchCanonicalize,
-                Pass::CfgCleanup,
-            ],
-        );
+        self.run_pass_round("default", &RAW_FIRST_ROUND);
+        self.run_pass_round("default", &RAW_SECOND_ROUND);
+        // Each function runs both passes before the next does, which the record takes
+        // for each pass running on all of them: a function's passes read no other.
         let mut terminal_payloads_changed = false;
         {
-            let module = self.module();
+            let module = self.work.module();
             let module_ctx = &module.ctx;
-            for &func in &self.funcs {
-                let _span = trace_span!(
-                    "sonatina.codegen.evm.aggregate_scratch_cleanup.func",
-                    func_ref = func.as_u32()
-                )
-                .entered();
-                terminal_payloads_changed |= module.func_store.modify(func, |function| {
-                    cleanup_dead_aggregate_alloca_trees(function, module_ctx);
+            StepRecorder::run_passes(
+                self.recorder.as_mut(),
+                module,
+                &self.funcs,
+                &[
+                    MachinePassKind::DeadAllocaTrees,
+                    MachinePassKind::ReuseTerminalWordBuffers,
+                ],
+                |func, function, mut steps| {
+                    let _span = trace_span!(
+                        "sonatina.codegen.evm.aggregate_scratch_cleanup.func",
+                        func_ref = func.as_u32()
+                    )
+                    .entered();
+                    cleanup_dead_aggregate_alloca_trees(function, module_ctx, steps.as_deref_mut());
+                    StepLog::next_pass(&mut steps);
                     assert_aggregate_legalized(function, module_ctx);
-                    reuse_terminal_word_buffers(function)
-                });
-            }
+                    let reused = reuse_terminal_word_buffers(function);
+                    StepLog::step(
+                        &mut steps,
+                        0,
+                        StepKind::ReuseTerminalWordBuffers,
+                        function,
+                        None,
+                    );
+                    terminal_payloads_changed |= reused;
+                },
+            );
         }
         if terminal_payloads_changed {
             self.func_behavior_dirty = true;
-            self.run_pass_round("terminal_payload", &[Pass::Sccp, Pass::LoadStore]);
+            self.run_pass_round("terminal_payload", &TERMINAL_PAYLOAD_ROUND);
             self.ptr_escape = Some(compute_ptr_escape_summaries(
                 self.module(),
                 &self.funcs,
                 &self.backend.isa,
             ));
+        } else {
+            self.record_empty_passes(kinds_of(&TERMINAL_PAYLOAD_ROUND));
         }
         Ok(())
     }

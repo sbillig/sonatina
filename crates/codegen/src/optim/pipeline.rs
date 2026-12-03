@@ -1122,7 +1122,7 @@ fn run_pass(
         }
         Pass::ScalarCanonicalize => {
             let _span = trace_span!("sonatina.optim.pipeline.pass.scalar_canonicalize").entered();
-            ScalarCanonicalize::new().run_with_steps(func, log)
+            ScalarCanonicalize::new().run_with_steps(func, log.as_deref_mut())
         }
         Pass::BitScan => {
             let _span = trace_span!("sonatina.optim.pipeline.pass.bit_scan").entered();
@@ -1130,7 +1130,7 @@ fn run_pass(
         }
         Pass::KnownBitsSimplify => {
             let _span = trace_span!("sonatina.optim.pipeline.pass.known_bits_simplify").entered();
-            KnownBitsSimplify::new().run_with_steps(func, log)
+            KnownBitsSimplify::new().run_with_steps(func, log.as_deref_mut())
         }
         Pass::CheckedArithElim => {
             let _span = trace_span!("sonatina.optim.pipeline.pass.checked_arith_elim").entered();
@@ -1282,8 +1282,11 @@ fn run_pass(
         }
         Pass::Adce => {
             let _span = trace_span!("sonatina.optim.pipeline.pass.adce").entered();
-            AdceSolver::with_call_policy(AdceCallPolicy::UseCurrentFuncEffects)
-                .run_with_steps(func, log, 0)
+            AdceSolver::with_call_policy(AdceCallPolicy::UseCurrentFuncEffects).run_with_steps(
+                func,
+                log.as_deref_mut(),
+                0,
+            )
         }
         Pass::Licm => {
             let _span = trace_span!("sonatina.optim.pipeline.pass.licm").entered();
@@ -1313,10 +1316,12 @@ fn run_pass(
                     Some(&object_memory),
                 )
             };
+            StepLog::step(&mut log, 0, StepKind::Licm, func, None);
             let cleaned = {
                 let _span = trace_span!("sonatina.optim.pipeline.licm.cleanup").entered();
                 CfgCleanup::new().run(func)
             };
+            StepLog::step(&mut log, 1, StepKind::CfgCleanup, func, None);
             changed || cleaned
         }
         Pass::LoopRotate => {
@@ -1396,7 +1401,7 @@ fn run_pass(
                     &mut ctx.cfg,
                     &mut ctx.domtree,
                     Some(&object_memory),
-                    log,
+                    log.as_deref_mut(),
                 )
             }
         }
@@ -1406,6 +1411,20 @@ fn run_pass(
             false
         }
     };
+    // The passes of one step.
+    let step = match pass {
+        Pass::AggregateCombine => Some(StepKind::AggregateCombine),
+        Pass::AggregateScalarize => Some(StepKind::AggregateScalarize),
+        Pass::LoadStore => Some(StepKind::LoadStore),
+        Pass::CheckedArithElim => Some(StepKind::CheckedArithElim),
+        Pass::MergeIndexChecks => Some(StepKind::MergeIndexChecks),
+        Pass::RangeBranchSimplify => Some(StepKind::RangeBranchSimplify),
+        Pass::LoopStrengthReduce => Some(StepKind::LoopStrengthReduce),
+        _ => None,
+    };
+    if let Some(step) = step {
+        StepLog::step(&mut log, 0, step, func, None);
+    }
     PassResult::new(pass, changed)
 }
 

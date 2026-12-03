@@ -78,21 +78,46 @@ pub struct SectionLowering {
     pub machine_steps: MachineSteps,
     /// Every pass from the selection of the section's functions to the
     /// critical-edge split that made `source_ir`: `lowered` is each function of
-    /// the section just after its selection, `decls` the declarations of its
-    /// module, and the passes are always `ConstrefSpecialize`, `ConstData`,
-    /// `ObjectCombine`, `ObjOutParam`, `ObjByvalAbi`, `ObjAbiElide`,
-    /// `ObjLoadStore`, `ObjLower`, `ExpandAbi`, `PruneFuncs`, `EvmLegalize`,
-    /// `EvmLegalizeAdce`, `EvmLegalizeCfgCleanup`, `PostEvmLegalizeCfgCleanup`,
-    /// `AggregateCleanup`, `PostValidatePrune`, `LegalizeEdgeSplit`,
-    /// `MemLegalize`, `MemCleanup`, `RawMemoryCleanup`, `FoldFresh`,
-    /// `KeccakWords`, `PromoteMallocs`, `UnitErasure` and `EdgeSplit`, in that
-    /// order. The two prunes have no step, and `EvmLegalizeCfgCleanup` and
-    /// `PostEvmLegalizeCfgCleanup` have the `func_behavior` their cleanup read;
-    /// no other has any, and no step has facts. Every other pass has at most
-    /// one step, of the kind that matches it, listing the functions the pass
-    /// changed; `MemCleanup` has any number, each of kind `DeadSlots`,
-    /// `MemAdce` or `MemCfgCleanup`. `machine_steps` has none of these but
-    /// `EdgeSplit`.
+    /// the section just after its selection and `decls` the declarations of
+    /// its module. The passes are always these seventy-one, in this order,
+    /// whether they ran or not; one that did not run has no step, adds and
+    /// drops no function and lists no function behavior:
+    ///
+    /// - `ConstrefSpecialize`, which runs where the profile cleans up, and, if
+    ///   it cloned a function, `DeadArgElim`, `PruneFuncs`, `Sccp`,
+    ///   `CfgCleanup` and `PruneFuncs`;
+    /// - `ConstData`, `ObjectCombine`, `ObjOutParam`, `ObjByvalAbi`,
+    ///   `ObjAbiElide`, `ObjLoadStore`, `ObjLower`, `ExpandAbi`, `PruneFuncs`,
+    ///   `EvmLegalize`, `EvmLegalizeAdce`, `EvmLegalizeCfgCleanup` and
+    ///   `PostEvmLegalizeCfgCleanup`, which only `-O0` runs;
+    /// - the cleanup of the aggregates, where the profile cleans up:
+    ///   `CfgCleanup`, `AggregateCombine`, `AggregateScalarize`; `CfgCleanup`,
+    ///   `ScalarCanonicalize`, `KnownBitsSimplify`, `Sccp`, `CfgCleanup`;
+    ///   `UniformConstArg`, `DeadArgElim`, `ForwardedRetElim`, `DeadRetElim`
+    ///   and, if a return lane went, `DeadArgElim`; `CfgCleanup`,
+    ///   `BranchCanonicalize`, `LoadStore`, `ScalarCanonicalize`,
+    ///   `KnownBitsSimplify`, `Sccp`, `BranchCanonicalize`, `CfgCleanup`;
+    /// - `PostValidatePrune`, `LegalizeEdgeSplit`, `MemLegalize` and
+    ///   `MemCleanup`;
+    /// - the raw memory cleanup, where the profile cleans up: `CfgCleanup`,
+    ///   `BranchCanonicalize`, `ScalarCanonicalize`, `Gvn`, `Licm`,
+    ///   `CfgCleanup`; `BranchCanonicalize`, `LoadStore`, `CheckedArithElim`,
+    ///   `MergeIndexChecks`, `RangeBranchSimplify`, `Sccp`,
+    ///   `LoopStrengthReduce`, `ScalarCanonicalize`, `LoadStore`, `Sccp`,
+    ///   `BranchCanonicalize`, `CfgCleanup`; `DeadAllocaTrees` and
+    ///   `ReuseTerminalWordBuffers`, which take each function in turn; and,
+    ///   if a terminal word buffer was reused, `Sccp` and `LoadStore`;
+    /// - `FoldFresh`, `KeccakWords`, `PromoteMallocs`, `UnitErasure` and
+    ///   `EdgeSplit`.
+    ///
+    /// A pass of a round of passes is of the kind of the pass it runs, and
+    /// takes the steps that pass takes in `machine_steps`; the others take one
+    /// step of their own kind, but `MemCleanup` and `DeadAllocaTrees`, which
+    /// take a `DeadSlots`, a `MemAdce` and a `MemCfgCleanup` for each round of
+    /// their cleanup, and `Licm`, which takes a `Licm` and a `CfgCleanup`.
+    /// The two prunes have no step. A pass that reads function behavior lists
+    /// it. `machine_steps` has none of these passes or steps but `EdgeSplit`
+    /// and those of the machine kinds.
     pub pre_machine_steps: MachineSteps,
 }
 
@@ -160,15 +185,11 @@ pub struct FuncSummary {
     pub mutates: bool,
 }
 
-/// The pass of a `MachinePass`. `ConstrefSpecialize` to `PostValidatePrune`
-/// are the passes of the EVM pipeline between the selection of the section's
-/// functions and the memory legalization, `LegalizeEdgeSplit`, `MemLegalize`,
-/// `MemCleanup` and `RawMemoryCleanup` are the memory legalization and the
-/// cleanup after it, and `FoldFresh`, `KeccakWords`, `PromoteMallocs` and
-/// `UnitErasure` the passes of the IR pipeline after them, all of
-/// `SectionLowering::pre_machine_steps` only; `EdgeSplit` is in both records;
-/// the others are in `machine_steps` only. `PruneFuncs` and `PostValidatePrune`
-/// drop the functions unreachable from the section's roots and have no step.
+/// The pass of a `MachinePass`. `CfgCleanup` to `CoalesceCopies` are the passes
+/// of `machine_steps`, and `CfgCleanup` to `Gvn` are passes of
+/// `pre_machine_steps` too, in the rounds of its cleanups; the rest are of
+/// `pre_machine_steps` only, but `EdgeSplit`, which is in both. A prune drops
+/// the functions unreachable from the section's roots and has no step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MachinePassKind {
     CfgCleanup,
@@ -195,12 +216,24 @@ pub enum MachinePassKind {
     EvmLegalizeAdce,
     EvmLegalizeCfgCleanup,
     PostEvmLegalizeCfgCleanup,
-    AggregateCleanup,
+    AggregateCombine,
+    AggregateScalarize,
+    UniformConstArg,
+    DeadArgElim,
+    ForwardedRetElim,
+    DeadRetElim,
+    Licm,
+    LoadStore,
+    CheckedArithElim,
+    MergeIndexChecks,
+    RangeBranchSimplify,
+    LoopStrengthReduce,
     PostValidatePrune,
     LegalizeEdgeSplit,
     MemLegalize,
     MemCleanup,
-    RawMemoryCleanup,
+    DeadAllocaTrees,
+    ReuseTerminalWordBuffers,
     FoldFresh,
     KeccakWords,
     PromoteMallocs,
@@ -221,10 +254,11 @@ pub struct MachineStep {
 /// `GvnRewrite`, and `Adce` runs `Adce` rounds and `CfgCleanup`. A pass of
 /// `ScalarCanonicalize` or `KnownBitsSimplify` runs rounds of its step. A step
 /// of rounds is one round, the same round of each function it lists. The
-/// passes of `SectionLowering::pre_machine_steps` are of one step of their own
-/// kind each, but `MemCleanup`, which runs `DeadSlots`, `MemAdce` and
-/// `MemCfgCleanup` in turn, one triple for each round of the cleanup that some
-/// function took. `MemAdce` is the dead code of one `AdceSolver` run removed,
+/// other passes of `SectionLowering::pre_machine_steps` are of one step of
+/// their own kind each, but `MemCleanup` and `DeadAllocaTrees`, which run
+/// `DeadSlots`, `MemAdce` and `MemCfgCleanup` in turn, one triple for each round
+/// of the cleanup that some function took, and `Licm`, which runs `Licm` and
+/// `CfgCleanup`. `MemAdce` is the dead code of one `AdceSolver` run removed,
 /// all its rounds, and `MemCfgCleanup` the `CfgCleanup` that ends the run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepKind {
@@ -253,13 +287,24 @@ pub enum StepKind {
     EvmLegalizeAdce,
     EvmLegalizeCfgCleanup,
     PostEvmLegalizeCfgCleanup,
-    AggregateCleanup,
+    AggregateCombine,
+    AggregateScalarize,
+    UniformConstArg,
+    DeadArgElim,
+    ForwardedRetElim,
+    DeadRetElim,
+    Licm,
+    LoadStore,
+    CheckedArithElim,
+    MergeIndexChecks,
+    RangeBranchSimplify,
+    LoopStrengthReduce,
     LegalizeEdgeSplit,
     MemLegalize,
     DeadSlots,
     MemAdce,
     MemCfgCleanup,
-    RawMemoryCleanup,
+    ReuseTerminalWordBuffers,
     FoldFresh,
     KeccakWords,
     PromoteMallocs,

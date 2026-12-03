@@ -2375,20 +2375,17 @@ pub fn assert_aggregate_legalized(function: &Function, module: &ModuleCtx) {
     }
 }
 
-pub fn cleanup_dead_aggregate_alloca_trees(function: &mut Function, module: &ModuleCtx) -> bool {
+/// Removes the slots of aggregates that nothing reads, and what only they kept
+/// alive, in the rounds of the cleanup of the memory legalization, which
+/// report their steps to `steps`.
+pub(crate) fn cleanup_dead_aggregate_alloca_trees(
+    function: &mut Function,
+    module: &ModuleCtx,
+    steps: Option<&mut StepLog>,
+) -> bool {
     let mut cleanup = AggregateLowerToMemoryLegalize::default();
     cleanup.collect_dead_aggregate_alloca_slots(function, module);
-
-    let mut changed = false;
-    loop {
-        let removed_slots = cleanup.remove_dead_materialized_slots(function);
-        let removed_dead = AdceSolver::new().run(function);
-        let progress = removed_slots || removed_dead;
-        changed |= progress;
-        if !progress {
-            return changed;
-        }
-    }
+    cleanup.cleanup_legalized_artifacts(function, steps)
 }
 
 #[cfg(test)]
