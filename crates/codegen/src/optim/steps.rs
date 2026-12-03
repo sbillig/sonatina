@@ -494,8 +494,9 @@ mod tests {
     use super::StepRecorder;
     use crate::{
         isa::evm::LateCleanupProfile,
-        object::lowering::StepKind,
+        object::lowering::{MachinePassKind, StepKind},
         optim::pipeline::{Pass, run_function_pass_round},
+        transform::aggregate::cleanup_dead_aggregate_alloca_trees,
     };
 
     /// SCCP returns right after its first cleanup for `%g`, which has no
@@ -611,6 +612,53 @@ func public %f(v0.i256) -> i256 {
                 assert!(kinds.contains(&step.kind), "{pass:?}: {:?}", step.kind);
             }
         }
+    }
+
+    /// The cleanup of dead aggregate slots takes a step for each of its phases that changes
+    /// something, as the cleanup of the memory legalization does: a slot nothing reads goes
+    /// with its stores, and the value stored goes with the dead code.
+    #[test]
+    fn the_cleanup_of_dead_slots_records_its_steps() {
+        let parsed = parse_module(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %f(v0.i256) {
+    block0:
+        v1.*[i256; 2] = alloca [i256; 2];
+        v2.*i256 = gep v1 0.i256 1.i256;
+        v3.i256 = add v0 1.i256;
+        mstore v2 v3 i256;
+        evm_stop;
+}
+"#,
+        )
+        .unwrap();
+        let funcs = parsed.module.funcs();
+        let mut recorder = StepRecorder::new(&parsed.module, &funcs);
+        StepRecorder::run_passes(
+            Some(&mut recorder),
+            &parsed.module,
+            &funcs,
+            &[MachinePassKind::DeadAllocaTrees],
+            |_, function, mut steps| {
+                cleanup_dead_aggregate_alloca_trees(
+                    function,
+                    &parsed.module.ctx,
+                    steps.as_deref_mut(),
+                );
+            },
+        );
+        let steps = recorder.finish(LateCleanupProfile::Speed);
+        let kinds: Vec<_> = steps.passes[0].steps.iter().map(|step| step.kind).collect();
+        assert_eq!(kinds, [StepKind::DeadSlots, StepKind::MemAdce]);
+        assert!(
+            steps.passes[0].steps[0].funcs[0]
+                .out
+                .text
+                .find("alloca")
+                .is_none()
+        );
     }
 
     const TWO_FUNCS: &str = r#"
