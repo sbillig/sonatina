@@ -84,9 +84,9 @@ impl AdceSolver {
     }
 
     /// `run`, reporting to `steps` each round of dead code elimination as
-    /// `kinds.0` in phase `first_phase`, with the loops that round proved
-    /// finite, and the cleanup as `kinds.1` in the next. With `split_pass` the
-    /// cleanup is the next pass of the log.
+    /// `kinds.0` in phase `first_phase`, with the loops that round removed,
+    /// which it proved finite, and the cleanup as `kinds.1` in the next. With
+    /// `split_pass` the cleanup is the next pass of the log.
     pub(crate) fn run_with_cleanup_steps(
         &mut self,
         func: &mut Function,
@@ -117,7 +117,8 @@ impl AdceSolver {
     }
 
     /// Returns `true` if dead code elimination changed the function, and, if
-    /// `record`, the loops it may remove, which it proved finite.
+    /// `record`, the loops it removed, which it proved finite: those whose back
+    /// edge is gone.
     fn run_dce(&mut self, func: &mut Function, record: bool) -> (bool, Option<Vec<FiniteLoop>>) {
         self.clear();
 
@@ -165,7 +166,22 @@ impl AdceSolver {
             self.mark_by_inst(func, inst, &pdf_set);
         }
 
-        (self.eliminate_dead_code(func), finite_loops)
+        let changed = self.eliminate_dead_code(func);
+        let removed = finite_loops.map(|loops| {
+            loops
+                .into_iter()
+                .filter(|lp| {
+                    !(func.layout.is_block_inserted(lp.header)
+                        && func.layout.is_block_inserted(lp.latch)
+                        && func
+                            .layout
+                            .last_inst_of(lp.latch)
+                            .and_then(|term| func.dfg.branch_info(term))
+                            .is_some_and(|branch| branch.dests().contains(&lp.header)))
+                })
+                .collect()
+        });
+        (changed, removed)
     }
 
     fn mark_inst(&mut self, func: &Function, inst: InstId) {

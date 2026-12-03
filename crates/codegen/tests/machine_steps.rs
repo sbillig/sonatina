@@ -493,6 +493,15 @@ fn check_facts(input: &FuncSnap, output: &FuncSnap, facts: &StepFacts, machine: 
             finite.header.0
         );
         assert!(values.contains(&finite.step.as_u32()));
+        // The round removed the loop: its back edge is gone from the output.
+        let header = format!("block{}", finite.header.0);
+        let kept = block_lines(&output.text).into_iter().any(|(block, lines)| {
+            block == finite.latch.0
+                && lines
+                    .last()
+                    .is_some_and(|term| term.split([' ', ';', ')']).any(|word| word == header))
+        });
+        assert!(!kept, "{name}: a listed loop keeps its back edge");
         for block in [finite.latch, finite.exit] {
             assert!(dests.contains_key(&block.0), "{name}: no block{}", block.0);
         }
@@ -587,21 +596,6 @@ fn operand_demand(function: &Function, inst: InstId, index: usize, demand: U256)
     }
 }
 
-/// The bits of a value of type `ty` that demanded bits can name: none if it is
-/// not an integer.
-fn type_mask(ty: Type) -> U256 {
-    match ty {
-        Type::I1 => U256::one(),
-        Type::I8 => U256::from(u8::MAX),
-        Type::I16 => U256::from(u16::MAX),
-        Type::I32 => U256::from(u32::MAX),
-        Type::I64 => U256::from(u64::MAX),
-        Type::I128 => U256::from(u128::MAX),
-        Type::I256 => U256::MAX,
-        _ => U256::zero(),
-    }
-}
-
 /// The demanded bits of a step, missing ones none, are a post-fixpoint of
 /// the backward demanded-bits condition on its input `function`: an
 /// instruction used outside values demands all of its operands (`mstore8`
@@ -611,7 +605,18 @@ fn type_mask(ty: Type) -> U256 {
 fn check_demanded(name: &str, function: &Function, demanded: &BTreeMap<ValueId, U256>) {
     let of = |value| demanded.get(&value).copied().unwrap_or_default();
     let needs = |inst: InstId, value: ValueId, need: U256| {
-        let need = need & type_mask(function.dfg.value_ty(value));
+        // The bits demanded bits can name: those of the type, none for a value that is not an integer.
+        let mask = match function.dfg.value_ty(value) {
+            Type::I1 => U256::one(),
+            Type::I8 => U256::from(u8::MAX),
+            Type::I16 => U256::from(u16::MAX),
+            Type::I32 => U256::from(u32::MAX),
+            Type::I64 => U256::from(u64::MAX),
+            Type::I128 => U256::from(u128::MAX),
+            Type::I256 => U256::MAX,
+            _ => U256::zero(),
+        };
+        let need = need & mask;
         assert!(
             function.dfg.value_is_imm(value) || of(value) & need == need,
             "{name}: inst {} needs {need:#x} of v{}, claimed {:#x}",
@@ -1117,23 +1122,20 @@ fn pass_steps(lowering: &SectionLowering, pass: MachinePassKind) -> Vec<(StepKin
 /// The steps of a pass, each of its kind and the functions it lists.
 type PassSteps<'a> = Vec<(StepKind, Vec<&'a str>)>;
 
-/// The steps of the pass `at` of `PRE_PASSES`.
-fn steps_at(lowering: &SectionLowering, at: usize) -> PassSteps<'_> {
-    lowering.pre_machine_steps.passes[at]
-        .steps
-        .iter()
-        .map(|step| {
-            let funcs = step.funcs.iter().map(|func| func.out.func.as_str());
-            (step.kind, funcs.collect())
-        })
-        .collect()
-}
-
 /// The passes of `which` that take a step, with the place of each in
 /// `PRE_PASSES` and its steps.
 fn taken(lowering: &SectionLowering, which: Range<usize>) -> Vec<(usize, PassSteps<'_>)> {
     which
-        .map(|at| (at, steps_at(lowering, at)))
+        .map(|at| {
+            let steps = lowering.pre_machine_steps.passes[at].steps.iter();
+            let steps: PassSteps<'_> = steps
+                .map(|step| {
+                    let funcs = step.funcs.iter().map(|func| func.out.func.as_str());
+                    (step.kind, funcs.collect())
+                })
+                .collect();
+            (at, steps)
+        })
         .filter(|(_, steps)| !steps.is_empty())
         .collect()
 }
@@ -1174,14 +1176,9 @@ fn text_before_at<'a>(lowering: &'a SectionLowering, at: usize, func: &str) -> &
 /// The text of `func` just before `pass` of `pre_machine_steps`, the first of
 /// its kind.
 fn text_before<'a>(lowering: &'a SectionLowering, pass: MachinePassKind, func: &str) -> &'a str {
-    let at = position(lowering, pass);
-    text_before_at(lowering, at, func)
-}
-
-/// The place of the first pass `kind` in `pre_machine_steps`.
-fn position(lowering: &SectionLowering, kind: MachinePassKind) -> usize {
     let passes = &lowering.pre_machine_steps.passes;
-    passes.iter().position(|pass| pass.kind == kind).unwrap()
+    let at = passes.iter().position(|p| p.kind == pass).unwrap();
+    text_before_at(lowering, at, func)
 }
 
 /// The text of `func` just before `pass` of `pre_machine_steps` and after it,
@@ -2644,6 +2641,51 @@ object @Loop {
         panic!("{:?}", func.facts);
     };
     assert_eq!((finite.header.0, finite.latch.0, finite.exit.0), (1, 1, 1));
+}
+
+/// The loop of `%entry` is one the dead code elimination proves finite, but its
+/// counter is read after it, so the loop stays; the step of the legalization
+/// that removes the dead sum next to it lists no loop.
+#[test]
+fn pre_machine_steps_list_no_finite_loop_that_stays() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+
+func public %entry() {
+    block0:
+        v0.i256 = evm_calldata_load 0.i32;
+        v9.i256 = add v0 3.i256;
+        jump block1;
+
+    block1:
+        v1.i256 = phi (0.i256 block0) (v2 block1);
+        v2.i256 = add v1 1.i256;
+        v3.i1 = lt v2 10.i256;
+        br v3 block1 block2;
+
+    block2:
+        mstore 0.i32 v2 i256;
+        evm_return 0.i32 32.i32;
+}
+
+object @Loop {
+  section runtime {
+    entry %entry;
+  }
+}
+"#;
+    let lowering = recorded_lowering(source, OptLevel::O0);
+    let (before, after) = pass_texts(&lowering, MachinePassKind::EvmLegalizeAdce, "entry");
+    assert!(
+        before.contains("add v0 3.i256") && !after.contains("add v0 3.i256"),
+        "{before}"
+    );
+    assert!(
+        after.contains("= phi ") && after.contains("br v"),
+        "{after}"
+    );
+    let step = &pass_of(&lowering, MachinePassKind::EvmLegalizeAdce).steps[0];
+    assert!(step.funcs[0].facts.finite_loops.is_empty());
 }
 
 /// A branch whose arms are both dead is made a jump by one round of the dead

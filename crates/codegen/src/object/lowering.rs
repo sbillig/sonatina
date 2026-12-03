@@ -258,8 +258,9 @@ pub struct MachineStep {
 /// their own kind each, but `MemCleanup` and `DeadAllocaTrees`, which run
 /// `DeadSlots`, `MemAdce` and `MemCfgCleanup` in turn, one triple for each round
 /// of the cleanup that some function took, and `Licm`, which runs `Licm` and
-/// `CfgCleanup`. `MemAdce` is the dead code of one `AdceSolver` run removed,
-/// all its rounds, and `MemCfgCleanup` the `CfgCleanup` that ends the run.
+/// `CfgCleanup`. `MemAdce` is the dead code one round of an `AdceSolver` run
+/// removed, a step for each round of the run, with the loops it removed, and
+/// `MemCfgCleanup` the `CfgCleanup` that ends the run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepKind {
     CfgCleanup,
@@ -334,7 +335,11 @@ pub struct StepFacts {
     pub demanded_bits: Option<Vec<(ValueId, U256)>>,
     /// For `SccpPrune` and `SccpFold`.
     pub sccp: Option<SccpFacts>,
-    /// For `Adce`: the loops it may remove, which it proved finite.
+    /// For a round of dead code elimination (`Adce`, `EvmLegalizeAdce`,
+    /// `MemAdce`): the loops the round removed, whose back edge is gone from
+    /// the function after the step, each of which it proved finite in the
+    /// function before it. A loop that is proved finite and stays is not
+    /// listed.
     pub finite_loops: Vec<FiniteLoop>,
     /// For `GvnPrune` and `GvnRewrite`.
     pub gvn: Option<GvnFacts>,
