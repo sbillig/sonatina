@@ -4129,6 +4129,32 @@ func public %f(v0.i256) {{
 }
 
 #[test]
+fn evm_word_terminals_need_an_i256_word() {
+    let cfg = VerifierConfig::for_level(VerificationLevel::Full);
+    for terminal in ["evm_return_word", "evm_revert_bare_word"] {
+        let module = |ty: &str, cast: &str| {
+            format!(
+                "target = \"evm-ethereum-osaka\"\nfunc public %f(v0.i256) {{\n    block0:\n        v1.{ty} = {cast};\n        {terminal} v1;\n}}\n"
+            )
+        };
+        let result = parse_and_verify_module(&module("i256", "add v0 1.i256"), &cfg);
+        assert!(result.is_ok(), "{terminal}: {:?}", result.err());
+        let Err(ParseVerifyError::Verify(report)) =
+            parse_and_verify_module(&module("i32", "trunc v0 i32"), &cfg)
+        else {
+            panic!("{terminal}: a narrow word is rejected");
+        };
+        assert!(
+            report.diagnostics.iter().any(|d| {
+                d.code == DiagnosticCode::InstOperandTypeMismatch
+                    && d.message.contains(&format!("{terminal} word must be i256"))
+            }),
+            "{terminal}: {report}"
+        );
+    }
+}
+
+#[test]
 fn evm_fixed_memory_limit_zero_rejects_every_fixed_access_but_memory_free_terminals() {
     let cfg = VerifierConfig::for_level(VerificationLevel::Full);
     let module = |body: &str| {
@@ -4141,6 +4167,8 @@ fn evm_fixed_memory_limit_zero_rejects_every_fixed_access_but_memory_free_termin
         "evm_return 0.i256 0.i256;",
         "evm_return_code 0.i256 v0;",
         "evm_revert_word 1.i256 v0;",
+        "evm_return_word v0;",
+        "evm_revert_bare_word v0;",
     ] {
         let result = parse_and_verify_module(&module(body), &cfg);
         assert!(result.is_ok(), "{body}: {:?}", result.err());

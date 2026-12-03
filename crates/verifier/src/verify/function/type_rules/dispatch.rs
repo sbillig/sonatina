@@ -2454,6 +2454,40 @@ impl VerifyInst for evm::EvmRevertWord {
     }
 }
 
+/// `word` is an `i256`.
+macro_rules! impl_evm_word_terminal_rule {
+    ($($ty:ty => $name:literal),+ $(,)?) => {
+        $(
+            impl VerifyInst for $ty {
+                fn verify_inst(&self, verifier: &mut FunctionVerifier<'_>, inst_id: InstId) {
+                    let location = verifier.inst_location(inst_id);
+                    verifier.expect_no_result(inst_id, location.clone());
+                    if let Some(ty) = verifier.value_ty(*self.word())
+                        && ty != Type::I256
+                    {
+                        verifier.emit(
+                            Diagnostic::error(
+                                DiagnosticCode::InstOperandTypeMismatch,
+                                concat!($name, " word must be i256"),
+                                location,
+                            )
+                            .with_note(format!(
+                                "operand v{} has type {ty:?}",
+                                self.word().as_u32()
+                            )),
+                        );
+                    }
+                }
+            }
+        )+
+    };
+}
+
+impl_evm_word_terminal_rule!(
+    evm::EvmReturnWord => "evm_return_word",
+    evm::EvmRevertBareWord => "evm_revert_bare_word",
+);
+
 macro_rules! impl_evm_arithmetic_rule {
     ($($ty:ty),+ $(,)?) => {
         $(

@@ -75,11 +75,13 @@ super::impl_inst_build! {EvmCall, (gas: ValueId, addr: ValueId, val: ValueId, ar
 super::impl_inst_build! {EvmCallCode, (gas: ValueId, addr: ValueId, val: ValueId, arg_addr: ValueId, arg_len: ValueId, ret_addr: ValueId, ret_len: ValueId)}
 super::impl_inst_build! {EvmReturn, (addr: ValueId, len: ValueId)}
 super::impl_inst_build! {EvmReturnCode, (code_offset: ValueId, len: ValueId)}
+super::impl_inst_build! {EvmReturnWord, (word: ValueId)}
 super::impl_inst_build! {EvmDelegateCall, (gas: ValueId, ext_addr: ValueId, arg_addr: ValueId, arg_len: ValueId, ret_addr: ValueId, ret_len: ValueId)}
 super::impl_inst_build! {EvmCreate2, (val: ValueId, addr: ValueId, len: ValueId, salt: ValueId)}
 super::impl_inst_build! {EvmStaticCall, (gas: ValueId, ext_addr: ValueId, arg_addr: ValueId, arg_len: ValueId, ret_addr: ValueId, ret_len: ValueId)}
 super::impl_inst_build! {EvmRevert, (addr: ValueId, len: ValueId)}
 super::impl_inst_build! {EvmRevertWord, (sel: ValueId, word: ValueId)}
+super::impl_inst_build! {EvmRevertBareWord, (word: ValueId)}
 super::impl_inst_build! {EvmSelfDestruct, (addr: ValueId)}
 super::impl_inst_build! {EvmMalloc, (size: ValueId)}
 

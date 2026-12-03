@@ -1023,7 +1023,9 @@ impl TerminalPrivateMallocAnalysis<'_> {
                 EvmInstKind::EvmReturn(ret) => (*ret.addr(), *ret.len()),
                 EvmInstKind::EvmRevert(revert) => (*revert.addr(), *revert.len()),
                 // Its payload is in no memory.
-                EvmInstKind::EvmRevertWord(_) => return true,
+                EvmInstKind::EvmRevertWord(_)
+                | EvmInstKind::EvmReturnWord(_)
+                | EvmInstKind::EvmRevertBareWord(_) => return true,
                 _ if self.function.dfg.inst(inst).is_terminator() => {
                     let mut succs = self.cfg.succs_of(block);
                     return succs

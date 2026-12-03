@@ -697,10 +697,24 @@ fn compute_inlinee_summary(
                 continue;
             }
 
-            // `evm_revert_word` costs what its two stores and revert did.
-            if func.dfg.downcast::<&evm::EvmRevertWord>(inst_id).is_some() {
-                base_cost +=
-                    2 * EffectCostClass::Mutate.base_cost() + EffectCostClass::Control.base_cost();
+            // `evm_revert_word` costs what its two stores and revert did, and
+            // `evm_return_word` and `evm_revert_bare_word` what their store and
+            // return or revert did.
+            let stores: i32 = if func.dfg.downcast::<&evm::EvmRevertWord>(inst_id).is_some() {
+                2
+            } else if func.dfg.downcast::<&evm::EvmReturnWord>(inst_id).is_some()
+                || func
+                    .dfg
+                    .downcast::<&evm::EvmRevertBareWord>(inst_id)
+                    .is_some()
+            {
+                1
+            } else {
+                0
+            };
+            if stores > 0 {
+                base_cost += stores * EffectCostClass::Mutate.base_cost()
+                    + EffectCostClass::Control.base_cost();
                 continue;
             }
 
@@ -844,4 +858,51 @@ fn compute_scalarization_benefit_score(summary: ScalarizationBenefitSummary) -> 
             + (summary.aggregate_return_count.min(2) as i32 * 5);
     }
     score
+}
+
+#[cfg(test)]
+mod tests {
+    use sonatina_parser::parse_module;
+
+    use super::*;
+
+    /// The summary of `%f`, which ends with `tail`, after `v1 = add v0 1`.
+    fn summary(tail: &str) -> InlineeSummary {
+        let source = format!(
+            "target = \"evm-ethereum-osaka\"\nfunc private %f(v0.i256) {{\n    block0:\n        v1.i256 = add v0 1.i256;\n        {tail}\n}}\n"
+        );
+        let module = parse_module(&source).expect("parse").module;
+        let func = module.funcs()[0];
+        module.func_store.view(func, |function| {
+            compute_inlinee_summary(func, function, None, None, &InlinerConfig::default())
+        })
+    }
+
+    /// A terminal that carries a word costs what the store and the terminal it
+    /// stands for did, and `evm_revert_word` what its two stores and revert did.
+    #[test]
+    fn word_terminals_cost_their_expansion() {
+        for (word, expansion) in [
+            (
+                "evm_return_word v1;",
+                "mstore 0.i256 v1 i256;\n        evm_return 0.i256 32.i256;",
+            ),
+            (
+                "evm_revert_bare_word v1;",
+                "mstore 0.i256 v1 i256;\n        evm_revert 0.i256 32.i256;",
+            ),
+            (
+                "evm_revert_word 1313373041.i32 v1;",
+                "mstore 0.i256 1.i256 i256;\n        mstore 4.i256 v1 i256;\n        evm_revert 0.i256 36.i256;",
+            ),
+        ] {
+            let (word_summary, expansion_summary) = (summary(word), summary(expansion));
+            assert_eq!(
+                word_summary.base_cost, expansion_summary.base_cost,
+                "{word}"
+            );
+            assert_eq!(word_summary.insts, expansion_summary.insts, "{word}");
+            assert_eq!(word_summary.ir_insts, expansion_summary.ir_insts, "{word}");
+        }
+    }
 }

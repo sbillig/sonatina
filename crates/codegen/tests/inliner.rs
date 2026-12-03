@@ -753,17 +753,32 @@ func public %caller(v0.i32, v1.i32) -> i32 {
 }
 
 #[test]
-fn terminating_splice_counts_revert_word_as_its_expansion() {
-    // `%fail` adds five values and reverts with the last: spelled with
-    // `evm_revert_word` or with the two stores and `evm_revert` it stands
-    // for, its body weighs 7 against the cap.
-    let tail = [
-        "evm_revert_word 1313373041.i32 v5;",
-        "mstore 0.i256 35408467139433450592217433187231851964531694900788300625387963629091585785856.i256 i256;\n        mstore 4.i256 v5 i256;\n        evm_revert 0.i256 36.i256;",
+fn terminating_splice_counts_word_terminals_as_their_expansion() {
+    // `%fail` adds five values and ends with the last: spelled with
+    // `evm_revert_word` or with the two stores and `evm_revert` it stands for,
+    // its body weighs 7 against the cap, and 6 with `evm_return_word` or
+    // `evm_revert_bare_word` or with the store and the terminal they stand for.
+    let tails = [
+        (
+            7,
+            "evm_revert_word 1313373041.i32 v5;",
+            "mstore 0.i256 35408467139433450592217433187231851964531694900788300625387963629091585785856.i256 i256;\n        mstore 4.i256 v5 i256;\n        evm_revert 0.i256 36.i256;",
+        ),
+        (
+            6,
+            "evm_return_word v5;",
+            "mstore 0.i256 v5 i256;\n        evm_return 0.i256 32.i256;",
+        ),
+        (
+            6,
+            "evm_revert_bare_word v5;",
+            "mstore 0.i256 v5 i256;\n        evm_revert 0.i256 32.i256;",
+        ),
     ];
-    for tail in tail {
-        let source = format!(
-            r#"
+    for (weight, word, expansion) in tails {
+        for tail in [word, expansion] {
+            let source = format!(
+                r#"
 target = "evm-ethereum-osaka"
 
 func private %fail(v0.i256) {{
@@ -789,22 +804,23 @@ func public %caller(v0.i1, v1.i256, v2.i256) {{
         return;
 }}
 "#
-        );
-        for (cap, spliced) in [(6, 0), (7, 2)] {
-            let mut parsed = sonatina_parser::parse_module(&source)
-                .unwrap_or_else(|errs| panic!("parse failed: {errs:?}"));
-            let stats = Inliner::new(InlinerConfig {
-                splice_max_insts: cap,
-                ..Default::default()
-            })
-            .run(&mut parsed.module);
-            assert_module_verified(&parsed.module);
-            assert_eq!(
-                stats.calls_spliced,
-                spliced,
-                "cap {cap}, tail `{tail}`:\n{}",
-                dump_module(&parsed.module)
             );
+            for (cap, spliced) in [(weight - 1, 0), (weight, 2)] {
+                let mut parsed = sonatina_parser::parse_module(&source)
+                    .unwrap_or_else(|errs| panic!("parse failed: {errs:?}"));
+                let stats = Inliner::new(InlinerConfig {
+                    splice_max_insts: cap,
+                    ..Default::default()
+                })
+                .run(&mut parsed.module);
+                assert_module_verified(&parsed.module);
+                assert_eq!(
+                    stats.calls_spliced,
+                    spliced,
+                    "cap {cap}, tail `{tail}`:\n{}",
+                    dump_module(&parsed.module)
+                );
+            }
         }
     }
 }

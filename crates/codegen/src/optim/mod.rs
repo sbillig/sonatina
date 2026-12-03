@@ -45,18 +45,27 @@ pub(crate) mod uniform_const_arg;
 pub use pipeline::{Pass, Pipeline, Step};
 use sonatina_ir::{
     Function, InstId,
-    inst::{data::AggMake, evm::EvmRevertWord},
+    inst::{
+        data::AggMake,
+        evm::{EvmReturnWord, EvmRevertBareWord, EvmRevertWord},
+    },
 };
 
 /// The instructions `inst` stands for in a size budget: one, one per operand
-/// for an `agg.make`, as for the insert chain it replaces, and three for an
-/// `evm_revert_word`, as for the two stores and the revert it replaces, so that
-/// how a value or a revert is spelled does not change what a budget allows.
+/// for an `agg.make`, as for the insert chain it replaces, three for an
+/// `evm_revert_word`, as for the two stores and the revert it replaces, and two
+/// for an `evm_return_word` or an `evm_revert_bare_word`, as for the store and
+/// the return or revert, so that how a value or a revert is spelled does not
+/// change what a budget allows.
 pub(crate) fn inst_size(func: &Function, inst: InstId) -> usize {
     if let Some(make) = func.dfg.downcast::<&AggMake>(inst) {
         make.values().len()
     } else if func.dfg.downcast::<&EvmRevertWord>(inst).is_some() {
         3
+    } else if func.dfg.downcast::<&EvmReturnWord>(inst).is_some()
+        || func.dfg.downcast::<&EvmRevertBareWord>(inst).is_some()
+    {
+        2
     } else {
         1
     }

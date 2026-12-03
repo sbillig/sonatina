@@ -168,6 +168,12 @@ frontend contract.
   higher-IR semantics reverts with the 36 bytes of the four low bytes of `sel`
   and then `word`, without touching IR memory. It lowers to
   `MSTORE 0 (sel << 224); MSTORE 4 word; REVERT 0 36` at machine lowering.
+- **E7.** `evm_return_word word` and `evm_revert_bare_word word` are
+  memory-free terminal instructions whose higher-IR semantics return, or revert
+  with, the 32 bytes of `word` without touching IR memory. They lower to
+  `MSTORE 0 word; RETURN 0 32` and `MSTORE 0 word; REVERT 0 32` at machine
+  lowering. `evm_revert_bare_word` is `evm_revert_word` without its selector,
+  and the name says so: `evm_revert_word` keeps its meaning.
 
 ## Undefined Behavior (Complete List)
 

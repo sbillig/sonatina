@@ -1,0 +1,56 @@
+target = "evm-ethereum-osaka"
+
+#! `evm_return_word` reads no memory, so a store to a local before it is dead.
+# sameln: func public %removes_local_store_before_return_word(v0.i256) {
+# not:         mstore
+# check:       evm_return_word v0;
+func public %removes_local_store_before_return_word(v0.i256) {
+    block0:
+        v1.*i256 = alloca i256;
+        mstore v1 v0 i256;
+        evm_return_word v0;
+}
+
+#! The allocation the store was to, and its address, go with it.
+# sameln: func public %removes_dead_malloc_before_return_word(v0.i256) {
+# not:         evm_malloc
+# not:         mstore
+# check:       evm_return_word v0;
+func public %removes_dead_malloc_before_return_word(v0.i256) {
+    block0:
+        v1.*i8 = evm_malloc 32.i256;
+        v2.i256 = ptr_to_int v1 i256;
+        mstore v2 v0 i256;
+        evm_return_word v0;
+}
+
+#! The word is not read from memory: the store before `evm_return_word` of the
+#! word it reads is the only one that stays dead, and a store to storage stays.
+# sameln: func public %keeps_storage_write_before_return_word(v0.i256) {
+# check:       evm_sstore 1.i256 v0;
+# nextln:      evm_return_word v0;
+func public %keeps_storage_write_before_return_word(v0.i256) {
+    block0:
+        evm_sstore 1.i256 v0;
+        evm_return_word v0;
+}
+
+#! Storage writes are dead on `evm_revert_bare_word`, as on `evm_revert`.
+# sameln: func public %removes_storage_write_before_revert_bare_word(v0.i256) {
+# not:         evm_sstore
+# check:       evm_revert_bare_word v0;
+func public %removes_storage_write_before_revert_bare_word(v0.i256) {
+    block0:
+        evm_sstore 1.i256 v0;
+        evm_revert_bare_word v0;
+}
+
+#! `evm_revert_bare_word` reads no memory either.
+# sameln: func public %removes_absolute_store_before_revert_bare_word(v0.i256) {
+# not:         mstore
+# check:       evm_revert_bare_word v0;
+func public %removes_absolute_store_before_revert_bare_word(v0.i256) {
+    block0:
+        mstore 64.i256 7.i256 i256;
+        evm_revert_bare_word v0;
+}

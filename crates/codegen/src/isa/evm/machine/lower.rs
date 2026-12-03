@@ -385,6 +385,12 @@ impl FuncLowerCtx<'_> {
             EvmInstKind::EvmMloadBytes(load) => self.lower_mload_bytes(source_inst, load),
             EvmInstKind::EvmReturnCode(ret) => self.lower_return_code(source_inst, ret),
             EvmInstKind::EvmRevertWord(revert) => self.lower_revert_word(source_inst, revert),
+            EvmInstKind::EvmReturnWord(ret) => {
+                self.lower_word_terminal(source_inst, *ret.word(), false)
+            }
+            EvmInstKind::EvmRevertBareWord(revert) => {
+                self.lower_word_terminal(source_inst, *revert.word(), true)
+            }
             EvmInstKind::Mstore(mstore) => self.lower_mstore(source_inst, mstore),
             EvmInstKind::Alloca(_) => self.lower_alloca(source_inst),
             EvmInstKind::Gep(gep) => self.lower_gep(source_inst, gep.values()),
@@ -555,6 +561,29 @@ impl FuncLowerCtx<'_> {
         self.append_inst_no_result_to(block, evm::EvmMstore::new(self.is, zero, selector));
         self.append_inst_no_result_to(block, evm::EvmMstore::new(self.is, four, word));
         self.insert_no_result(source_inst, evm::EvmRevert::new(self.is, zero, len))
+    }
+
+    /// `evm_mstore 0 word; evm_return 0 32`, or `evm_revert 0 32` for a revert.
+    /// The immediates are made in the order the store and the terminal that
+    /// `evm_return_word` stands for make them, so the machine IR is the same.
+    fn lower_word_terminal(
+        &mut self,
+        source_inst: sonatina_ir::InstId,
+        word: ValueId,
+        revert: bool,
+    ) -> Result<(), String> {
+        let zero = self.i256_imm(0);
+        let word = self.lower_value(word)?;
+        let len = self.i256_imm(32);
+        let block = self
+            .current_block
+            .expect("word terminal lowering needs a current block");
+        self.append_inst_no_result_to(block, evm::EvmMstore::new(self.is, zero, word));
+        if revert {
+            self.insert_no_result(source_inst, evm::EvmRevert::new(self.is, zero, len))
+        } else {
+            self.insert_no_result(source_inst, evm::EvmReturn::new(self.is, zero, len))
+        }
     }
 
     fn lower_mstore(

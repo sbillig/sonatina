@@ -9,8 +9,8 @@ use sonatina_ir::{
         data::{Alloca, Memzero, Mload, Mstore},
         evm::{
             EvmCalldataLoad, EvmCodeLoad, EvmInvalid, EvmMalloc, EvmMloadBytes, EvmMstore8,
-            EvmReturn, EvmReturnCode, EvmRevert, EvmRevertWord, EvmSelfDestruct, EvmSload,
-            EvmSstore, EvmStop, EvmTload, EvmTstore,
+            EvmReturn, EvmReturnCode, EvmReturnWord, EvmRevert, EvmRevertBareWord, EvmRevertWord,
+            EvmSelfDestruct, EvmSload, EvmSstore, EvmStop, EvmTload, EvmTstore,
         },
     },
 };
@@ -1225,6 +1225,7 @@ fn exit_commits_visible_writes(func: &Function, block: sonatina_ir::BlockId) -> 
 
     if <&EvmRevert as InstDowncast>::downcast(is, inst).is_some()
         || <&EvmRevertWord as InstDowncast>::downcast(is, inst).is_some()
+        || <&EvmRevertBareWord as InstDowncast>::downcast(is, inst).is_some()
         || <&EvmInvalid as InstDowncast>::downcast(is, inst).is_some()
     {
         return false;
@@ -1241,6 +1242,7 @@ fn exit_commits_visible_writes(func: &Function, block: sonatina_ir::BlockId) -> 
     if <&control_flow::Return as InstDowncast>::downcast(is, inst).is_some()
         || <&EvmReturn as InstDowncast>::downcast(is, inst).is_some()
         || <&EvmReturnCode as InstDowncast>::downcast(is, inst).is_some()
+        || <&EvmReturnWord as InstDowncast>::downcast(is, inst).is_some()
         || <&EvmSelfDestruct as InstDowncast>::downcast(is, inst).is_some()
         || <&EvmStop as InstDowncast>::downcast(is, inst).is_some()
     {

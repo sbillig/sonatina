@@ -16,8 +16,9 @@ use crate::{
             EvmGasLimit, EvmGasPrice, EvmInvalid, EvmKeccak256, EvmLog0, EvmLog1, EvmLog2, EvmLog3,
             EvmLog4, EvmMalloc, EvmMcopy, EvmMload, EvmMloadBytes, EvmMsize, EvmMstore, EvmMstore8,
             EvmNumber, EvmOrigin, EvmPrevRandao, EvmReturn, EvmReturnCode, EvmReturnDataCopy,
-            EvmReturnDataSize, EvmRevert, EvmRevertWord, EvmSelfBalance, EvmSelfDestruct, EvmSload,
-            EvmSstore, EvmStaticCall, EvmStop, EvmTimestamp, EvmTload, EvmTstore,
+            EvmReturnDataSize, EvmReturnWord, EvmRevert, EvmRevertBareWord, EvmRevertWord,
+            EvmSelfBalance, EvmSelfDestruct, EvmSload, EvmSstore, EvmStaticCall, EvmStop,
+            EvmTimestamp, EvmTload, EvmTstore,
         },
     },
     isa::evm::space::{CALLDATA, CODE, MEMORY, RETURNDATA, STORAGE, TRANSIENT},
@@ -818,7 +819,10 @@ fn classify_declared_effects_with<S: EffectSink>(
         return sink.finish();
     }
 
-    if dfg.downcast::<&EvmRevertWord>(inst_id).is_some() {
+    if dfg.downcast::<&EvmRevertWord>(inst_id).is_some()
+        || dfg.downcast::<&EvmReturnWord>(inst_id).is_some()
+        || dfg.downcast::<&EvmRevertBareWord>(inst_id).is_some()
+    {
         sink.add_other(OtherEffects::CONTROL);
         return sink.finish();
     }

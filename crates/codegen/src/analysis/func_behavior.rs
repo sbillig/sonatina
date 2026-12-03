@@ -7,8 +7,8 @@ use sonatina_ir::{
     inst::{
         control_flow,
         evm::{
-            EvmInvalid, EvmReturn, EvmReturnCode, EvmRevert, EvmRevertWord, EvmSelfDestruct,
-            EvmStop,
+            EvmInvalid, EvmReturn, EvmReturnCode, EvmReturnWord, EvmRevert, EvmRevertBareWord,
+            EvmRevertWord, EvmSelfDestruct, EvmStop,
         },
     },
     module::FuncRef,
@@ -530,6 +530,7 @@ pub(crate) fn is_committing_exit(func: &Function, inst: sonatina_ir::InstId) -> 
     if <&control_flow::Return as InstDowncast>::downcast(is, inst_data).is_some()
         || <&EvmReturn as InstDowncast>::downcast(is, inst_data).is_some()
         || <&EvmReturnCode as InstDowncast>::downcast(is, inst_data).is_some()
+        || <&EvmReturnWord as InstDowncast>::downcast(is, inst_data).is_some()
         || <&EvmSelfDestruct as InstDowncast>::downcast(is, inst_data).is_some()
         || <&EvmStop as InstDowncast>::downcast(is, inst_data).is_some()
     {
@@ -538,6 +539,7 @@ pub(crate) fn is_committing_exit(func: &Function, inst: sonatina_ir::InstId) -> 
 
     <&EvmRevert as InstDowncast>::downcast(is, inst_data).is_none()
         && <&EvmRevertWord as InstDowncast>::downcast(is, inst_data).is_none()
+        && <&EvmRevertBareWord as InstDowncast>::downcast(is, inst_data).is_none()
         && <&EvmInvalid as InstDowncast>::downcast(is, inst_data).is_none()
         && <&control_flow::Unreachable as InstDowncast>::downcast(is, inst_data).is_none()
 }
@@ -713,6 +715,54 @@ func private %caller_revert() {
         let caller_revert_effects = module.ctx.func_effects(caller_revert);
         assert!(caller_revert_effects.noreturn);
         assert!(!caller_revert_effects.may_commit_visible_writes);
+    }
+
+    #[test]
+    fn word_terminals_end_functions_without_touching_memory() {
+        let module = parse(
+            r#"
+target = "evm-ethereum-osaka"
+
+func private %commit(v0.i256) {
+    block0:
+        evm_return_word v0;
+}
+
+func private %revert_now(v0.i256) {
+    block0:
+        evm_revert_bare_word v0;
+}
+
+func private %revert_selector(v0.i256) {
+    block0:
+        evm_revert_word 1.i32 v0;
+}
+
+func private %store_and_return(v0.i256) {
+    block0:
+        mstore 0.i256 v0 i256;
+        evm_return 0.i256 32.i256;
+}
+"#,
+        );
+
+        analyze_module(&module);
+
+        for (name, commits) in [
+            ("commit", true),
+            ("revert_now", false),
+            ("revert_selector", false),
+            ("store_and_return", true),
+        ] {
+            let effects = module.ctx.func_effects(find_func(&module, name));
+            assert!(effects.noreturn, "{name}");
+            assert!(!effects.will_return, "{name}");
+            assert_eq!(effects.may_commit_visible_writes, commits, "{name}");
+            // The pair that a word terminal stands for reads and writes memory.
+            let touches_memory = name == "store_and_return";
+            assert_eq!(effects.may_read_spaces.contains(MEMORY), touches_memory);
+            assert_eq!(effects.may_write_spaces.contains(MEMORY), touches_memory);
+        }
     }
 
     #[test]

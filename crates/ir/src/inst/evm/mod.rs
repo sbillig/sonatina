@@ -512,6 +512,16 @@ pub struct EvmReturnCode {
     len: ValueId,
 }
 
+/// Halt and return the 32 bytes of `word`, big endian, without touching IR
+/// linear memory. Lowers to `evm_mstore 0 word; evm_return 0 32` at EVM machine
+/// lowering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Inst)]
+#[inst(side_effect(crate::inst::SideEffect::Control))]
+#[inst(terminator)]
+pub struct EvmReturnWord {
+    word: ValueId,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Inst)]
 #[inst(side_effect(crate::inst::SideEffect::Write))]
 pub struct EvmDelegateCall {
@@ -560,6 +570,16 @@ pub struct EvmRevert {
 #[inst(terminator)]
 pub struct EvmRevertWord {
     sel: ValueId,
+    word: ValueId,
+}
+
+/// Halt and revert with the 32 bytes of `word`, big endian, without touching IR
+/// linear memory: `evm_revert_word` without its selector, so it is `bare`.
+/// Lowers to `evm_mstore 0 word; evm_revert 0 32` at EVM machine lowering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Inst)]
+#[inst(side_effect(crate::inst::SideEffect::Control))]
+#[inst(terminator)]
+pub struct EvmRevertBareWord {
     word: ValueId,
 }
 

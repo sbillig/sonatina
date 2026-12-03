@@ -168,11 +168,13 @@ pub struct EvmInstSet(
     evm::EvmCallCode,
     evm::EvmReturn,
     evm::EvmReturnCode,
+    evm::EvmReturnWord,
     evm::EvmDelegateCall,
     evm::EvmCreate2,
     evm::EvmStaticCall,
     evm::EvmRevert,
     evm::EvmRevertWord,
+    evm::EvmRevertBareWord,
     evm::EvmSelfDestruct,
     evm::EvmMalloc,
 );

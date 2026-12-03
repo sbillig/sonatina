@@ -1150,3 +1150,46 @@ fn lowering_record_of_revert_word() {
         .unwrap();
     assert!(addr >= 32, "{word}");
 }
+
+/// `evm_return_word word` and `evm_revert_bare_word word` expand in machine
+/// lowering to the store at 0 and the terminal that `return_word.sntn` also
+/// spells out, so each function lowers to the same machine IR and the section
+/// to the same bytes, at every level. The spelled-out store is at an immediate
+/// address, which the optimizer leaves alone.
+#[test]
+fn lowering_record_of_word_terminals() {
+    let words = evm_fixture("return_word.sntn");
+    let mut spelled = String::new();
+    for line in words.lines() {
+        let spelled_line = match line.trim().trim_end_matches(';').split_once(' ') {
+            Some(("evm_return_word", word)) => {
+                format!("mstore 0.i256 {word} i256;\n        evm_return 0.i256 32.i256;")
+            }
+            Some(("evm_revert_bare_word", word)) => {
+                format!("mstore 0.i256 {word} i256;\n        evm_revert 0.i256 32.i256;")
+            }
+            _ => line.to_string(),
+        };
+        spelled.push_str(&spelled_line);
+        spelled.push('\n');
+    }
+    assert_ne!(words, spelled);
+    check_fixture(&words, &[OptLevel::O0, OptLevel::O1, OptLevel::Os]);
+    for opt in [OptLevel::O0, OptLevel::O1, OptLevel::Os, OptLevel::O2] {
+        let (words, spelled) = (compile(&words, opt, true), compile(&spelled, opt, true));
+        for (word, store) in words.iter().zip(&spelled) {
+            for ((name, word), (_, store)) in word.sections.iter().zip(&store.sections) {
+                assert_eq!(word.bytes, store.bytes, "{name:?} at {opt:?}");
+                let (word, store) = (
+                    word.lowering.as_ref().expect("a lowering record"),
+                    store.lowering.as_ref().expect("a lowering record"),
+                );
+                assert_eq!(
+                    word.machine_steps.lowered, store.machine_steps.lowered,
+                    "{name:?} at {opt:?}"
+                );
+                assert_eq!(word.machine_ir, store.machine_ir, "{name:?} at {opt:?}");
+            }
+        }
+    }
+}

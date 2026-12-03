@@ -430,8 +430,10 @@ fn gives_wider_word(kind: EvmInstKind<'_>, width: ScalarWidth) -> bool {
         | EvmInstKind::EvmLog4(_)
         | EvmInstKind::EvmReturn(_)
         | EvmInstKind::EvmReturnCode(_)
+        | EvmInstKind::EvmReturnWord(_)
         | EvmInstKind::EvmRevert(_)
         | EvmInstKind::EvmRevertWord(_)
+        | EvmInstKind::EvmRevertBareWord(_)
         | EvmInstKind::EvmSelfDestruct(_) => false,
     }
 }
