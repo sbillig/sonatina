@@ -181,7 +181,9 @@ pub struct FuncSummary {
     pub reads: bool,
     /// May write memory.
     pub writes: bool,
-    /// May change other state, or allocate.
+    /// May change any state: write memory, change other state, or allocate,
+    /// as the passes that drop an unused call read it. A function nothing
+    /// has analyzed may do anything, so it does.
     pub mutates: bool,
 }
 
