@@ -1,0 +1,31 @@
+#! evm.case: heap_address
+#!   calldata: u32be(5)
+#!   expect: return u256(128)
+
+target = "evm-ethereum-osaka"
+
+# `%entry` returns the address of an allocation as a number, through
+# `evm_return_word`, so the allocation keeps its place on the heap, and what the
+# run returns is a heap address, as it is with the store and the return the
+# terminal stands for. The other allocation is private to the function and moves to
+# the frame.
+
+func public %entry() {
+    block0:
+        v0.i256 = evm_calldata_load 0.i32;
+        v1.*i8 = evm_malloc 32.i256;
+        v2.i256 = ptr_to_int v1 i256;
+        mstore v2 v0 i256;
+        v3.*i8 = evm_malloc 32.i256;
+        v4.i256 = ptr_to_int v3 i256;
+        mstore v4 v0 i256;
+        v5.i256 = evm_keccak256 v4 32.i256;
+        evm_sstore 1.i256 v5;
+        evm_return_word v2;
+}
+
+object @Contract {
+  section runtime {
+    entry %entry;
+  }
+}

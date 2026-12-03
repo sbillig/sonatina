@@ -33,6 +33,7 @@ use sonatina_ir::{
     inst::{BinaryInstKind, InstClassKind, UnaryInstKind, evm::EvmMstore8},
 };
 use sonatina_parser::parse_module;
+use sonatina_verifier::{VerificationLevel, VerifierConfig, verify_module};
 
 /// When a pass of `pre_machine_steps` runs: the passes that do not are in the
 /// record all the same, without a step and without function behavior.
@@ -2451,6 +2452,68 @@ object @Contract {
     }
     let lowering = recorded_lowering(source, OptLevel::O0);
     assert_eq!(taken(&lowering, AGGREGATE), []);
+}
+
+/// A word a halting terminal carries is no escape for the allocations of the
+/// function: the second allocation is used only in a hash, so it moves to the
+/// frame. The first allocation's address is returned as a number in one source
+/// and not in the other. Where it is, that use is one the promotion does not
+/// know, so the allocation stays on the heap and the number returned is a heap
+/// address (a frame address would be no other semantics, as the run chooses
+/// addresses); where it is not, the allocation is dead and goes. The source IR
+/// of both verifies.
+#[test]
+fn pre_machine_steps_keep_the_allocation_whose_address_a_word_returns() {
+    let body = |address: &str| {
+        format!(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %entry() {{
+    block0:
+        v0.i256 = evm_calldata_load 0.i32;
+        v1.*i8 = evm_malloc 32.i256;
+        v2.i256 = ptr_to_int v1 i256;
+        mstore v2 v0 i256;
+        v3.*i8 = evm_malloc 32.i256;
+        v4.i256 = ptr_to_int v3 i256;
+        mstore v4 v0 i256;
+        v5.i256 = evm_keccak256 v4 32.i256;
+        evm_sstore 1.i256 v5;
+        {address}
+}}
+
+object @Contract {{
+  section runtime {{
+    entry %entry;
+  }}
+}}
+"#
+        )
+    };
+    for opt in [OptLevel::O1, OptLevel::Os, OptLevel::O2] {
+        // `v2` is the address of the first allocation: it is returned, or it is not.
+        let returned = recorded_lowering(&body("evm_return_word v2;"), opt).source_ir;
+        let private = recorded_lowering(&body("evm_return_word v0;"), opt).source_ir;
+        for (ir, mallocs, allocas) in [(&returned, 1, 1), (&private, 0, 1)] {
+            assert_eq!(
+                ir.matches("= evm_malloc ").count(),
+                mallocs,
+                "{opt:?}: {ir}"
+            );
+            assert_eq!(ir.matches("= alloca ").count(), allocas, "{opt:?}: {ir}");
+            let parsed = parse_module(ir).expect("the source IR parses");
+            let report = verify_module(
+                &parsed.module,
+                &VerifierConfig::for_level(VerificationLevel::Full),
+            );
+            assert!(!report.has_errors(), "{opt:?}: {report}");
+        }
+        assert!(
+            returned.contains("evm_return_word v"),
+            "{opt:?}: {returned}"
+        );
+    }
 }
 
 /// `%entry` returns a word it stored in an allocation of 32 bytes: the raw
