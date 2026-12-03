@@ -16,6 +16,7 @@ use rayon::ThreadPoolBuilder;
 use sonatina_codegen::{
     EvmCompile, OptLevel,
     analysis::known_bits::KnownBitsQuery,
+    isa::evm::LateCleanupProfile,
     object::{
         ObjectArtifact,
         lowering::{
@@ -100,6 +101,7 @@ fn reads_behavior(kind: MachinePassKind) -> bool {
             | MachinePassKind::Adce
             | MachinePassKind::EvmLegalizeCfgCleanup
             | MachinePassKind::PostEvmLegalizeCfgCleanup
+            | MachinePassKind::MemCleanup
     )
 }
 
@@ -523,9 +525,12 @@ fn check_steps(steps: &MachineSteps, ir: &str) {
         assert!(decls.starts_with("target = "), "{decls}");
     }
     for pass in &steps.passes {
+        // Only `-O0` runs the cleanup after the legalization; the pass reads nothing where it does not.
+        let ran = pass.kind != MachinePassKind::PostEvmLegalizeCfgCleanup
+            || steps.profile == LateCleanupProfile::Off;
         assert_eq!(
             pass.func_behavior.is_some(),
-            reads_behavior(pass.kind),
+            reads_behavior(pass.kind) && ran,
             "{:?}",
             pass.kind
         );
@@ -636,16 +641,26 @@ fn check_lowering(lowering: &SectionLowering) {
         PRE_PASSES.map(|(pass, _)| pass)
     );
     for (pass, (_, kinds)) in passes.iter().zip(PRE_PASSES) {
-        assert!(pass.steps.len() <= 1 || kinds.len() > 1);
+        // The dead code eliminations take a step for each round of theirs.
+        let rounds = matches!(
+            pass.kind,
+            MachinePassKind::MemCleanup | MachinePassKind::EvmLegalizeAdce
+        );
+        assert!(pass.steps.len() <= 1 || rounds);
         assert!(!kinds.is_empty() || pass.steps.is_empty());
         assert!(!kinds.is_empty() || pass.added.is_empty());
         for step in &pass.steps {
             assert!(kinds.contains(&step.kind), "{:?}", pass.kind);
-            assert!(
-                step.funcs
-                    .iter()
-                    .all(|func| func.facts == StepFacts::default())
-            );
+            // Only the dead code eliminations have facts: the loops they prove finite.
+            let dead_code = matches!(step.kind, StepKind::MemAdce | StepKind::EvmLegalizeAdce);
+            for func in &step.funcs {
+                let facts = StepFacts {
+                    finite_loops: Vec::new(),
+                    ..func.facts.clone()
+                };
+                assert_eq!(facts, StepFacts::default(), "{:?}", pass.kind);
+                assert!(dead_code || func.facts.finite_loops.is_empty());
+            }
         }
     }
     let only_pre = &PRE_PASSES[..PRE_PASSES.len() - 1];
@@ -1970,9 +1985,8 @@ fn pre_machine_steps_list_the_aggregate_cleanup() {
 
 /// The dead code elimination of the legalization removes a loop that nothing
 /// reads, as it may where it proves the loop finite (a counter that steps by
-/// one up to a constant), and the step does not say that it did: the facts of
-/// every step of `pre_machine_steps` are the default, with no finite loop. It
-/// does so at `-O0`, where the module is not optimized before.
+/// one up to a constant), and the step says that it did: its facts name the
+/// loop. It does so at `-O0`, where the module is not optimized before.
 #[test]
 fn pre_machine_steps_evm_legalize_adce_removes_a_finite_loop() {
     let source = r#"
@@ -2018,10 +2032,120 @@ object @Loop {
         !after.contains("= phi ") && !after.contains("br v"),
         "{after}"
     );
-    let facts = pass_of(&lowering, MachinePassKind::EvmLegalizeAdce).steps[0].funcs[0]
-        .facts
-        .clone();
-    assert_eq!(facts, StepFacts::default());
+    let step = &pass_of(&lowering, MachinePassKind::EvmLegalizeAdce).steps[0];
+    let [func] = &step.funcs[..] else {
+        panic!("one function");
+    };
+    let [finite] = &func.facts.finite_loops[..] else {
+        panic!("{:?}", func.facts);
+    };
+    assert_eq!((finite.header.0, finite.latch.0, finite.exit.0), (1, 1, 1));
+}
+
+/// A branch whose arms are both dead is made a jump by one round of the dead
+/// code elimination, which leaves the comparison it tested dead for the next:
+/// each round is a step of its own.
+#[test]
+fn pre_machine_steps_take_a_step_for_each_round_of_the_dead_code_elimination() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+
+func public %entry() {
+    block0:
+        v0.i256 = evm_calldata_load 0.i32;
+        v1.i1 = lt v0 5.i256;
+        br v1 block1 block2;
+
+    block1:
+        v2.i256 = add v0 1.i256;
+        jump block3;
+
+    block2:
+        v3.i256 = add v0 2.i256;
+        jump block3;
+
+    block3:
+        mstore 0.i32 v0 i256;
+        evm_return 0.i32 32.i32;
+}
+
+object @Rounds {
+  section runtime {
+    entry %entry;
+  }
+}
+"#;
+    let lowering = recorded_lowering(source, OptLevel::O0);
+    assert_eq!(
+        pass_steps(&lowering, MachinePassKind::EvmLegalizeAdce),
+        [
+            (StepKind::EvmLegalizeAdce, vec!["entry"]),
+            (StepKind::EvmLegalizeAdce, vec!["entry"]),
+        ]
+    );
+    let steps = &pass_of(&lowering, MachinePassKind::EvmLegalizeAdce).steps;
+    let text = |round: usize| steps[round].funcs[0].out.text.as_str();
+    let (before, first, second) = (
+        text_before(&lowering, MachinePassKind::EvmLegalizeAdce, "entry"),
+        text(0),
+        text(1),
+    );
+    assert!(
+        before.contains("br v") && before.contains(" = lt "),
+        "{before}"
+    );
+    assert!(
+        !first.contains("br v") && first.contains(" = lt "),
+        "{first}"
+    );
+    assert!(!second.contains(" = lt "), "{second}");
+}
+
+/// The cleanup after the legalization is a pass of `-O0` alone: it reads the
+/// behavior of the module there, and where it does not run it reads none.
+#[test]
+fn pre_machine_steps_read_the_behavior_for_the_cleanups_that_ran() {
+    let source = fixture("transient_malloc_halting_raw_alloc");
+    let lowering = recorded_lowering(&source, OptLevel::O0);
+    let pass = pass_of(&lowering, MachinePassKind::PostEvmLegalizeCfgCleanup);
+    assert!(!pass.steps.is_empty() && pass.func_behavior.is_some());
+    for opt in [OptLevel::O1, OptLevel::Os, OptLevel::O2] {
+        let lowering = recorded_lowering(&source, opt);
+        let pass = pass_of(&lowering, MachinePassKind::PostEvmLegalizeCfgCleanup);
+        assert!(
+            pass.steps.is_empty() && pass.func_behavior.is_none(),
+            "{opt:?}"
+        );
+        let cleanup = pass_of(&lowering, MachinePassKind::EvmLegalizeCfgCleanup);
+        assert!(cleanup.func_behavior.is_some(), "{opt:?}");
+    }
+}
+
+/// The cleanup of the memory legalization reads the behavior of the module too:
+/// `mem_cleanup` lists it for every function, as the passes before it do.
+#[test]
+fn pre_machine_steps_read_the_behavior_for_the_memory_cleanup() {
+    let source = fixture("aggregate_legalize_dynamic_array_index");
+    for opt in [OptLevel::O0, OptLevel::O1] {
+        let lowering = recorded_lowering(&source, opt);
+        let pass = pass_of(&lowering, MachinePassKind::MemCleanup);
+        assert!(!pass.steps.is_empty(), "{opt:?}");
+        let behavior = pass.func_behavior.as_ref().expect("a list");
+        let listed: Vec<_> = behavior.iter().map(|b| b.func.as_str()).collect();
+        for snap in &lowering.pre_machine_steps.lowered {
+            assert!(
+                listed.contains(&snap.func.as_str()),
+                "{opt:?}: {}",
+                snap.func
+            );
+        }
+        for kind in [
+            MachinePassKind::LegalizeEdgeSplit,
+            MachinePassKind::MemLegalize,
+        ] {
+            assert!(pass_of(&lowering, kind).func_behavior.is_none());
+        }
+    }
 }
 
 /// `%abort` never returns, so the cleanup after the legalization drops the

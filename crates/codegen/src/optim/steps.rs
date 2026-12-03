@@ -116,6 +116,7 @@ fn reads_behavior(kind: MachinePassKind) -> bool {
             | MachinePassKind::Adce
             | MachinePassKind::EvmLegalizeCfgCleanup
             | MachinePassKind::PostEvmLegalizeCfgCleanup
+            | MachinePassKind::MemCleanup
     )
 }
 
@@ -289,6 +290,20 @@ impl StepRecorder {
             }
         }
         self.passes.extend(passes);
+    }
+
+    /// Records the pass `kind` as one that did not run: it has no step, and
+    /// lists no function behavior, which it read none of.
+    pub(crate) fn record_empty_pass(&mut self, module: &Module, kind: MachinePassKind) {
+        self.assert_unchanged(module, &format!("{kind:?}"));
+        self.passes.push(MachinePass {
+            kind,
+            func_behavior: None,
+            decls: None,
+            added: Vec::new(),
+            removed: Vec::new(),
+            steps: Vec::new(),
+        });
     }
 
     /// Starts the pass `kind`, which `end_module_pass` records by what it

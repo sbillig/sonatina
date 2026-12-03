@@ -71,38 +71,22 @@ impl AdceSolver {
     pub(crate) fn run_with_steps(
         &mut self,
         func: &mut Function,
-        mut steps: Option<&mut StepLog>,
+        steps: Option<&mut StepLog>,
         first_phase: usize,
     ) -> bool {
-        let mut changed = false;
-        loop {
-            let (round_changed, finite_loops) = self.run_dce(func, steps.is_some());
-            let facts = finite_loops.map(|finite_loops| StepFacts {
-                finite_loops,
-                ..StepFacts::default()
-            });
-            StepLog::step(&mut steps, first_phase, StepKind::Adce, func, facts);
-            if !round_changed {
-                break;
-            }
-            changed = true;
-        }
-        let cleaned_cfg = CfgCleanup::new().run(func);
-        StepLog::step(
-            &mut steps,
-            first_phase + 1,
-            StepKind::CfgCleanup,
+        self.run_with_cleanup_steps(
             func,
-            None,
-        );
-        changed || cleaned_cfg
+            steps,
+            first_phase,
+            (StepKind::Adce, StepKind::CfgCleanup),
+            false,
+        )
     }
 
-    /// `run`, reporting to `steps` the function as `kinds.0` in phase
-    /// `first_phase` once all rounds of dead code elimination are done, and as
-    /// `kinds.1` in the next once the cleanup has run: the record of a
-    /// legalization, which has no facts and takes the rounds as one step. With
-    /// `split_pass` the cleanup is the next pass of the log.
+    /// `run`, reporting to `steps` each round of dead code elimination as
+    /// `kinds.0` in phase `first_phase`, with the loops that round proved
+    /// finite, and the cleanup as `kinds.1` in the next. With `split_pass` the
+    /// cleanup is the next pass of the log.
     pub(crate) fn run_with_cleanup_steps(
         &mut self,
         func: &mut Function,
@@ -112,10 +96,18 @@ impl AdceSolver {
         split_pass: bool,
     ) -> bool {
         let mut changed = false;
-        while self.run_dce(func, false).0 {
+        loop {
+            let (round_changed, finite_loops) = self.run_dce(func, steps.is_some());
+            let facts = finite_loops.map(|finite_loops| StepFacts {
+                finite_loops,
+                ..StepFacts::default()
+            });
+            StepLog::step(&mut steps, first_phase, kinds.0, func, facts);
+            if !round_changed {
+                break;
+            }
             changed = true;
         }
-        StepLog::step(&mut steps, first_phase, kinds.0, func, None);
         if split_pass {
             StepLog::next_pass(&mut steps);
         }

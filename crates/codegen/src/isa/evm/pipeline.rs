@@ -317,17 +317,15 @@ impl EvmPipelineContext<'_> {
         self.ensure_only_section_funcs_remain()?;
         legalize_evm_section(module, &self.funcs, self.recorder.as_mut());
         self.func_behavior_dirty = true;
-        self.record_pass(
-            (
-                MachinePassKind::PostEvmLegalizeCfgCleanup,
-                Some(StepKind::PostEvmLegalizeCfgCleanup),
-            ),
-            |ctx| {
-                if ctx.backend.late_cleanup_profile == LateCleanupProfile::Off {
-                    ctx.run_pass_round("post_evm_legalize", &[Pass::CfgCleanup]);
-                }
-            },
-        );
+        // Only `-O0` runs the cleanup; the pass is recorded, empty and reading no behavior, where it does not.
+        let kind = MachinePassKind::PostEvmLegalizeCfgCleanup;
+        if self.backend.late_cleanup_profile == LateCleanupProfile::Off {
+            self.record_pass((kind, Some(StepKind::PostEvmLegalizeCfgCleanup)), |ctx| {
+                ctx.run_pass_round("post_evm_legalize", &[Pass::CfgCleanup]);
+            });
+        } else if let Some(recorder) = &mut self.recorder {
+            recorder.record_empty_pass(module, kind);
+        }
         Ok(())
     }
 
