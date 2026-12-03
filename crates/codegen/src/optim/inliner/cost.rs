@@ -700,19 +700,20 @@ fn compute_inlinee_summary(
             // `evm_revert_word` costs what its two stores and revert did, and
             // `evm_return_word` and `evm_revert_bare_word` what their store and
             // return or revert did.
-            let stores: i32 = if func.dfg.downcast::<&evm::EvmRevertWord>(inst_id).is_some() {
-                2
+            let stores: Option<i32> = if func.dfg.downcast::<&evm::EvmRevertWord>(inst_id).is_some()
+            {
+                Some(2)
             } else if func.dfg.downcast::<&evm::EvmReturnWord>(inst_id).is_some()
                 || func
                     .dfg
                     .downcast::<&evm::EvmRevertBareWord>(inst_id)
                     .is_some()
             {
-                1
+                Some(1)
             } else {
-                0
+                None
             };
-            if stores > 0 {
+            if let Some(stores) = stores {
                 base_cost += stores * EffectCostClass::Mutate.base_cost()
                     + EffectCostClass::Control.base_cost();
                 continue;

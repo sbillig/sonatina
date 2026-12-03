@@ -33,45 +33,35 @@ pub(crate) fn reuse_terminal_word_buffers(function: &mut Function) -> bool {
         } else {
             continue;
         };
-        if function.dfg.value_imm(len).map(|imm| imm.as_i256()) != Some(I256::from(32)) {
-            continue;
-        }
-        let Some(store) = function.layout.prev_inst_of(terminal) else {
-            continue;
-        };
-        let Some(write) = downcast::<&Mstore>(is, function.dfg.inst(store)) else {
-            continue;
-        };
-        if *write.ty() != Type::I256 || *write.addr() != addr {
-            continue;
-        }
-        let value = *write.value();
-        let Some((malloc, 0)) = analysis.exact_malloc_addr(function, addr) else {
-            continue;
-        };
-        let Some(allocation) = downcast::<&EvmMalloc>(is, function.dfg.inst(malloc)) else {
-            continue;
-        };
-        if function
-            .dfg
-            .value_imm(*allocation.size())
-            .map(|imm| imm.as_i256())
-            != Some(I256::from(32))
+        let word = I256::from(32);
+        // The store of a whole word to the allocation of exactly one, just before.
+        if function.dfg.value_imm(len).map(|imm| imm.as_i256()) == Some(word)
+            && let Some(store) = function.layout.prev_inst_of(terminal)
+            && let Some(write) = downcast::<&Mstore>(is, function.dfg.inst(store))
+            && *write.ty() == Type::I256
+            && *write.addr() == addr
+            && let Some((malloc, 0)) = analysis.exact_malloc_addr(function, addr)
+            && let Some(allocation) = downcast::<&EvmMalloc>(is, function.dfg.inst(malloc))
+            && function
+                .dfg
+                .value_imm(*allocation.size())
+                .map(|imm| imm.as_i256())
+                == Some(word)
         {
-            continue;
+            let value = *write.value();
+            if revert {
+                function
+                    .dfg
+                    .replace_inst(terminal, Box::new(EvmRevertBareWord::new(is, value)));
+            } else {
+                function
+                    .dfg
+                    .replace_inst(terminal, Box::new(EvmReturnWord::new(is, value)));
+            }
+            function.layout.remove_inst(store);
+            function.erase_inst(store);
+            changed = true;
         }
-        if revert {
-            function
-                .dfg
-                .replace_inst(terminal, Box::new(EvmRevertBareWord::new(is, value)));
-        } else {
-            function
-                .dfg
-                .replace_inst(terminal, Box::new(EvmReturnWord::new(is, value)));
-        }
-        function.layout.remove_inst(store);
-        function.erase_inst(store);
-        changed = true;
     }
     changed
 }

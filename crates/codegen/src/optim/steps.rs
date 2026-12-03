@@ -653,11 +653,10 @@ func public %f(v0.i256) {
         let kinds: Vec<_> = steps.passes[0].steps.iter().map(|step| step.kind).collect();
         assert_eq!(kinds, [StepKind::DeadSlots, StepKind::MemAdce]);
         assert!(
-            steps.passes[0].steps[0].funcs[0]
+            !steps.passes[0].steps[0].funcs[0]
                 .out
                 .text
-                .find("alloca")
-                .is_none()
+                .contains("alloca")
         );
     }
 

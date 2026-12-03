@@ -430,8 +430,8 @@ impl EvmPipelineContext<'_> {
             self.record_pass((kind, Some(StepKind::PostEvmLegalizeCfgCleanup)), |ctx| {
                 ctx.run_pass_round("post_evm_legalize", &[Pass::CfgCleanup]);
             });
-        } else if let Some(recorder) = &mut self.recorder {
-            recorder.record_empty_pass(module, kind);
+        } else {
+            self.record_empty_passes([kind]);
         }
         Ok(())
     }
