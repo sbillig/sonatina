@@ -351,6 +351,9 @@ pub struct StepFacts {
     /// For a `Licm` step: the loops it hoisted statements out of, in the
     /// order it did.
     pub hoists: Vec<LoopHoist>,
+    /// For a `LoopStrengthReduce` step: the address recurrences it made, in
+    /// the order it did.
+    pub strength: Vec<StrengthFamily>,
 }
 
 /// The solution of SCCP. A value without a constant may be anything.
@@ -417,6 +420,56 @@ pub enum HoistReason {
     /// It has no effect, but may fault or depend on a guard, and the first
     /// iteration of every entry to the loop reaches it.
     FirstIteration,
+}
+
+/// The memory accesses of a loop whose addresses `LoopStrengthReduce` made
+/// one recurrence of: the access with `old_addr` for operand now reads
+/// `phi + offset_bytes`, and `phi` is the integer address of
+/// `base + const_bytes + coeff_bytes * iv` in each iteration, which the
+/// instructions it inserted compute.
+///
+/// A value of the step's input is the value before the step; one a step
+/// made earlier in the step is its value there (an earlier family's `phi` may
+/// be the `iv` or the `base` of a later one). `ptr_to_int` of the base is the
+/// base itself for an integer base, and a missing base is address zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrengthFamily {
+    /// The loop's header and its latch, blocks of the function before the
+    /// step.
+    pub header: BlockId,
+    pub latch: BlockId,
+    /// The block that runs once each time the loop is entered: a block of
+    /// the function after the step, which the step may have made.
+    pub preheader: BlockId,
+    /// A phi of `header` that takes `init` from `preheader` and `iv + step`
+    /// from `latch`.
+    pub iv: ValueId,
+    pub init: GvnOperand,
+    pub step: i64,
+    pub base: Option<GvnOperand>,
+    pub coeff_bytes: i64,
+    pub const_bytes: i64,
+    /// `coeff_bytes * step`: what `phi` gains in an iteration.
+    pub step_bytes: i64,
+    /// A phi of `header` that takes `init_addr` from `preheader` and
+    /// `step_value` from `latch`.
+    pub phi: ValueId,
+    /// The address in the first iteration, computed in `preheader`.
+    pub init_addr: ValueId,
+    /// `phi + step_bytes`, computed in `latch`.
+    pub step_value: ValueId,
+    pub users: Vec<StrengthUser>,
+}
+
+/// A load or store whose address `LoopStrengthReduce` replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StrengthUser {
+    pub inst: InstId,
+    /// Its address operand before the step, `ptr_to_int(base) + const_bytes +
+    /// offset_bytes + coeff_bytes * iv` in each iteration.
+    pub old_addr: ValueId,
+    /// Its address operand after the step is `phi + offset_bytes`.
+    pub offset_bytes: i64,
 }
 
 /// The solution of GVN. A value without a class is in a class of its own.

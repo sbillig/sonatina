@@ -1376,7 +1376,14 @@ fn run_pass(
             {
                 let _span =
                     trace_span!("sonatina.optim.pipeline.loop_strength_reduce.solve").entered();
-                LoopStrengthReduce::new().run(func, &mut ctx.cfg, &mut ctx.domtree, &mut ctx.lpt)
+                let mut solver = LoopStrengthReduce::new();
+                let changed = solver.run(func, &mut ctx.cfg, &mut ctx.domtree, &mut ctx.lpt);
+                let strength = solver.take_strength();
+                facts = (!strength.is_empty()).then(|| StepFacts {
+                    strength,
+                    ..StepFacts::default()
+                });
+                changed
             }
         }
         Pass::CodeSink => {

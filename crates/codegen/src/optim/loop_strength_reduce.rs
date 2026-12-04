@@ -1,3 +1,5 @@
+use std::mem;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
 use sonatina_ir::{
@@ -20,11 +22,14 @@ use crate::{
     cfg_edit::CfgEditor,
     domtree::DomTree,
     loop_analysis::{Loop, LoopTree},
+    object::lowering::{GvnOperand, StrengthFamily, StrengthUser},
 };
 
 #[derive(Debug)]
 pub struct LoopStrengthReduce {
     rewrites: Vec<LoopRewritePlan>,
+    /// The recurrences the last run made.
+    strength: Vec<StrengthFamily>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -70,7 +75,13 @@ impl LoopStrengthReduce {
     pub fn new() -> Self {
         Self {
             rewrites: Vec::new(),
+            strength: Vec::new(),
         }
+    }
+
+    /// The recurrences the last run made, in order.
+    pub(crate) fn take_strength(&mut self) -> Vec<StrengthFamily> {
+        mem::take(&mut self.strength)
     }
 
     pub fn run(
@@ -81,6 +92,7 @@ impl LoopStrengthReduce {
         lpt: &mut LoopTree,
     ) -> bool {
         self.rewrites.clear();
+        self.strength.clear();
         cfg.compute(func);
         domtree.compute(cfg);
         lpt.compute(cfg, domtree);
@@ -159,11 +171,12 @@ impl LoopStrengthReduce {
             return LoopRewriteResult::Restart;
         }
 
-        let changed = self.apply_rewrite_plan(func, domtree, lpt, &plan);
-        if changed {
-            LoopRewriteResult::Changed(Box::new(plan))
-        } else {
+        let families = self.apply_rewrite_plan(func, domtree, lpt, &plan);
+        if families.is_empty() {
             LoopRewriteResult::NoChange
+        } else {
+            self.strength.extend(families);
+            LoopRewriteResult::Changed(Box::new(plan))
         }
     }
 
@@ -249,8 +262,8 @@ impl LoopStrengthReduce {
         domtree: &DomTree,
         lpt: &LoopTree,
         plan: &LoopRewritePlan,
-    ) -> bool {
-        let mut changed = false;
+    ) -> Vec<StrengthFamily> {
+        let mut families = Vec::new();
         let mut cache = MaterializeCache::default();
         for addr_plan in &plan.plans {
             let Some(base_preheader) = (match addr_plan.base {
@@ -291,15 +304,46 @@ impl LoopStrengthReduce {
             func.dfg
                 .append_phi_arg(phi_inst, addr_next, addr_plan.latch);
 
+            let mut users = Vec::new();
             for &user in &addr_plan.users {
+                let old_addr = memory_addr_operand(func, user.inst)
+                    .expect("a planned user is a memory access");
                 let addr =
                     emit_addr_offset_before_use(func, user.inst, addr_phi, user.offset_bytes);
                 rewrite_mem_addr(func, user.inst, addr);
+                users.push(StrengthUser {
+                    inst: user.inst,
+                    old_addr,
+                    offset_bytes: user.offset_bytes,
+                });
             }
-            changed = true;
+            let operand = |value| match func.dfg.value_imm(value) {
+                Some(imm) => GvnOperand::Imm(imm),
+                None => GvnOperand::Value(value),
+            };
+            families.push(StrengthFamily {
+                header: addr_plan.header,
+                latch: addr_plan.latch,
+                preheader: addr_plan.preheader,
+                iv: addr_plan.biv.phi,
+                init: operand(addr_plan.biv.init),
+                step: addr_plan
+                    .biv
+                    .step
+                    .signed_step_i64()
+                    .expect("a planned step is an i64"),
+                base: addr_plan.base.map(operand),
+                coeff_bytes: addr_plan.coeff_bytes,
+                const_bytes: addr_plan.const_bytes,
+                step_bytes: addr_plan.step_bytes,
+                phi: addr_phi,
+                init_addr,
+                step_value: addr_next,
+                users,
+            });
         }
 
-        changed
+        families
     }
 }
 
@@ -1084,7 +1128,7 @@ fn make_i256_imm(func: &mut Function, value: u64) -> ValueId {
 
 #[cfg(test)]
 mod tests {
-    use sonatina_ir::{ir_writer::FuncWriter, module::FuncRef};
+    use sonatina_ir::{Immediate, ir_writer::FuncWriter, module::FuncRef};
     use sonatina_parser::parse_module;
     use sonatina_verifier::{VerificationLevel, VerifierConfig, verify_function};
 
@@ -1473,5 +1517,304 @@ func public %const_base() -> i256 {
         assert!(!report.has_errors(), "{report}");
 
         FuncWriter::new(func_ref, func).dump_string()
+    }
+
+    /// The recurrences `LoopStrengthReduce` makes of `%f` in `src`, and its text after.
+    fn recurrences(src: &str) -> (Vec<StrengthFamily>, String, impl Fn(&str) -> ValueId) {
+        let parsed = parse_module(src).expect("parse");
+        let func_ref = parsed.module.funcs()[0];
+        let (strength, dump) = parsed.module.func_store.modify(func_ref, |func| {
+            let mut cfg = ControlFlowGraph::default();
+            let mut domtree = DomTree::default();
+            let mut lpt = LoopTree::default();
+            let mut solver = LoopStrengthReduce::new();
+            solver.run(func, &mut cfg, &mut domtree, &mut lpt);
+            (
+                solver.take_strength(),
+                FuncWriter::new(func_ref, func).dump_string(),
+            )
+        });
+        (strength, dump, move |name: &str| {
+            parsed.debug.value(func_ref, name).unwrap()
+        })
+    }
+
+    #[test]
+    fn records_the_recurrence_of_a_forward_loop() {
+        let (strength, dump, value) = recurrences(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %f(v0.*i256) -> i256 {
+    block0:
+        jump block1;
+
+    block1:
+        v1.i256 = phi (0.i256 block0) (v5 block2);
+        v2.i256 = phi (0.i256 block0) (v6 block2);
+        v3.i1 = lt v1 4.i256;
+        br v3 block2 block3;
+
+    block2:
+        v4.*i256 = gep v0 v1;
+        v7.i256 = mload v4 i256;
+        v6.i256 = add v2 v7;
+        v5.i256 = add v1 1.i256;
+        jump block1;
+
+    block3:
+        return v2;
+}
+"#,
+        );
+        assert_eq!(strength.len(), 1, "{dump}");
+        let family = &strength[0];
+        assert_eq!(
+            (family.header.0, family.latch.0, family.preheader.0),
+            (1, 2, 0)
+        );
+        assert_eq!(family.iv, value("v1"));
+        assert_eq!(family.base, Some(GvnOperand::Value(value("v0"))));
+        assert_eq!(family.init, GvnOperand::Imm(Immediate::zero(Type::I256)));
+        assert_eq!(
+            (
+                family.step,
+                family.coeff_bytes,
+                family.const_bytes,
+                family.step_bytes
+            ),
+            (1, 32, 0, 32)
+        );
+        let [user] = &family.users[..] else {
+            panic!("{:?}", family.users)
+        };
+        assert_eq!((user.old_addr, user.offset_bytes), (value("v4"), 0));
+        // The phi is in the header, takes the address `ptr_to_int v0` from the preheader, and
+        // `phi + 32` from the latch; the load reads it.
+        let phi = format!(
+            "v{}.i256 = phi (v{} block0) (v{} block2)",
+            family.phi.0, family.init_addr.0, family.step_value.0
+        );
+        let step = format!(
+            "v{}.i256 = add v{} 32.i256",
+            family.step_value.0, family.phi.0
+        );
+        let init = format!("v{}.i256 = ptr_to_int v0 i256", family.init_addr.0);
+        let load = format!(" = mload v{} i256", family.phi.0);
+        for text in [phi, step, init, load] {
+            assert!(dump.contains(&text), "{text}\n{dump}");
+        }
+    }
+
+    #[test]
+    fn records_the_offsets_of_a_family() {
+        let (strength, dump, value) = recurrences(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %f(v0.*i256) -> i256 {
+    block0:
+        jump block1;
+
+    block1:
+        v1.i256 = phi (0.i256 block0) (v6 block2);
+        v2.i256 = phi (0.i256 block0) (v10 block2);
+        v3.i1 = lt v1 4.i256;
+        br v3 block2 block3;
+
+    block2:
+        v4.*i256 = gep v0 v1;
+        v5.i256 = mload v4 i256;
+        v6.i256 = add v1 1.i256;
+        v7.*i256 = gep v0 v6;
+        v8.i256 = mload v7 i256;
+        v9.i256 = add v5 v8;
+        v10.i256 = add v2 v9;
+        jump block1;
+
+    block3:
+        return v2;
+}
+"#,
+        );
+        assert_eq!(strength.len(), 1, "{dump}");
+        let family = &strength[0];
+        assert_eq!((family.coeff_bytes, family.const_bytes), (32, 0));
+        let users: Vec<_> = family
+            .users
+            .iter()
+            .map(|user| (user.old_addr, user.offset_bytes))
+            .collect();
+        assert_eq!(users, [(value("v4"), 0), (value("v7"), 32)]);
+        assert!(
+            dump.contains(&format!("add v{} 32.i256", family.phi.0)),
+            "{dump}"
+        );
+    }
+
+    #[test]
+    fn records_the_recurrence_of_a_reverse_loop() {
+        let (strength, dump, value) = recurrences(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %f(v0.*[i256; 8]) -> i256 {
+    block0:
+        jump block1;
+
+    block1:
+        v1.i256 = phi (0.i256 block0) (v6 block2);
+        v2.i256 = phi (0.i256 block0) (v7 block2);
+        v3.i1 = lt v1 4.i256;
+        br v3 block2 block3;
+
+    block2:
+        v4.i256 = sub 7.i256 v1;
+        v5.*i256 = gep v0 0.i256 v4;
+        v8.i256 = mload v5 i256;
+        v7.i256 = add v2 v8;
+        v6.i256 = add v1 1.i256;
+        jump block1;
+
+    block3:
+        return v2;
+}
+"#,
+        );
+        assert_eq!(strength.len(), 1, "{dump}");
+        let family = &strength[0];
+        assert_eq!(family.iv, value("v1"));
+        assert_eq!(
+            (
+                family.step,
+                family.coeff_bytes,
+                family.const_bytes,
+                family.step_bytes
+            ),
+            (1, -32, 224, -32)
+        );
+        assert!(
+            dump.contains(&format!("sub v{} 32.i256", family.phi.0)),
+            "{dump}"
+        );
+    }
+
+    #[test]
+    fn records_nothing_for_a_loop_without_addresses() {
+        let (strength, dump, _) = recurrences(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %f(v0.i256) -> i256 {
+    block0:
+        jump block1;
+
+    block1:
+        v1.i256 = phi (0.i256 block0) (v3 block1);
+        v3.i256 = add v1 1.i256;
+        v4.i1 = lt v3 v0;
+        br v4 block1 block2;
+
+    block2:
+        return v3;
+}
+"#,
+        );
+        assert_eq!(strength, [], "{dump}");
+    }
+
+    #[test]
+    fn records_the_preheader_a_recurrence_splits() {
+        let (strength, dump, _) = recurrences(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %f(v0.i1, v1.*i256) -> i256 {
+    block0:
+        br v0 block1 block2;
+
+    block1:
+        jump block3;
+
+    block2:
+        jump block3;
+
+    block3:
+        v2.i256 = phi (0.i256 block1) (1.i256 block2) (v6 block4);
+        v3.i256 = phi (0.i256 block1) (0.i256 block2) (v7 block4);
+        v4.i1 = lt v2 4.i256;
+        br v4 block4 block5;
+
+    block4:
+        v5.*i256 = gep v1 v2;
+        v8.i256 = mload v5 i256;
+        v7.i256 = add v3 v8;
+        v6.i256 = add v2 1.i256;
+        jump block3;
+
+    block5:
+        return v3;
+}
+"#,
+        );
+        assert_eq!(strength.len(), 1, "{dump}");
+        let family = &strength[0];
+        assert_eq!((family.header.0, family.latch.0), (3, 4));
+        // The preheader is a block the step made, and the loop's start is a phi in it.
+        assert!(family.preheader.0 > 5, "{dump}");
+        let GvnOperand::Value(init) = family.init else {
+            panic!("{:?}", family.init)
+        };
+        let start = format!("v{}.i256 = phi (0.i256 block1) (1.i256 block2)", init.0);
+        assert!(dump.contains(&start), "{start}\n{dump}");
+    }
+
+    #[test]
+    fn records_the_constant_base_of_a_recurrence() {
+        let (strength, dump, value) = recurrences(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %f() -> i256 {
+    block0:
+        jump block1;
+
+    block1:
+        v0.i256 = phi (0.i256 block0) (v5 block2);
+        v1.i256 = phi (0.i256 block0) (v6 block2);
+        v2.i1 = lt v0 4.i256;
+        br v2 block2 block3;
+
+    block2:
+        v3.i256 = mul v0 32.i256;
+        v4.i256 = add 128.i256 v3;
+        v7.i256 = mload v4 i256;
+        v6.i256 = add v1 v7;
+        v5.i256 = add v0 1.i256;
+        jump block1;
+
+    block3:
+        return v1;
+}
+"#,
+        );
+        assert_eq!(strength.len(), 1, "{dump}");
+        let family = &strength[0];
+        assert_eq!(family.base, None);
+        assert_eq!(
+            (family.coeff_bytes, family.const_bytes, family.step_bytes),
+            (32, 128, 32)
+        );
+        assert_eq!(family.users[0].old_addr, value("v4"));
+        // A base of address zero starts at the constant, which a later fold of constants takes.
+        for text in [
+            format!("v{}.i256 = add 0.i256 128.i256", family.init_addr.0),
+            format!(
+                "v{}.i256 = phi (v{} block0) (v{} block2)",
+                family.phi.0, family.init_addr.0, family.step_value.0
+            ),
+        ] {
+            assert!(dump.contains(&text), "{text}\\n{dump}");
+        }
     }
 }

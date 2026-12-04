@@ -30,7 +30,7 @@ use sonatina_codegen::{
     },
 };
 use sonatina_ir::{
-    Function, InstId, Type, U256, ValueId,
+    Function, Immediate, InstId, Type, U256, ValueId,
     inst::{BinaryInstKind, InstClassKind, UnaryInstKind, evm::EvmMstore8},
 };
 use sonatina_parser::parse_module;
@@ -341,10 +341,10 @@ fn check_snap(snap: &FuncSnap, defs: &mut BTreeMap<u32, u32>) {
 fn func_values(text: &str) -> BTreeSet<u32> {
     let header = text.lines().next().unwrap();
     let args = header.split_once('(').unwrap().1.split(')').next().unwrap();
-    let args = args.split(", ").filter_map(|arg| {
-        let arg = arg.rsplit(' ').next()?.strip_prefix('v')?;
-        arg.split('.').next()?.parse().ok()
-    });
+    // An argument's type may hold spaces, as `*[i256; 8]` does.
+    let args = args
+        .split(", ")
+        .filter_map(|arg| arg.strip_prefix('v')?.split('.').next()?.parse().ok());
     block_lines(text)
         .iter()
         .flat_map(|(_, lines)| lines.iter().flat_map(|line| defined_values(line)))
@@ -505,6 +505,93 @@ fn check_facts(input: &FuncSnap, output: &FuncSnap, facts: &StepFacts, machine: 
                 Some(before) => assert_eq!(before, hoisted.from.0, "{name}: {:?}", hoisted.inst),
             }
         }
+    }
+    // The recurrences `LoopStrengthReduce` made: a phi of the loop's header in the step output
+    // that takes the address of the first iteration from the preheader and its sum with the step
+    // from the latch, which the memory accesses of the family read, or read an offset of.
+    let out_blocks = block_lines(&output.text);
+    let out_lines: Vec<_> = out_blocks.iter().flat_map(|(_, lines)| lines).collect();
+    let mut made = BTreeSet::new();
+    for family in &facts.strength {
+        let (header, latch, preheader) = (family.header.0, family.latch.0, family.preheader.0);
+        assert!(
+            dests.contains_key(&header) && dests.contains_key(&latch),
+            "{name}"
+        );
+        let (phi, init, step) = (family.phi, family.init_addr, family.step_value);
+        let incoming = format!(
+            "(v{} block{preheader}) (v{} block{latch})",
+            init.as_u32(),
+            step.as_u32()
+        );
+        let in_header = out_blocks.iter().filter(|(block, _)| *block == header);
+        assert!(
+            in_header.flat_map(|(_, lines)| lines).any(|line| {
+                line.starts_with(&format!("v{}.", phi.as_u32())) && line.contains(&incoming)
+            }),
+            "{name}: no recurrence phi v{} in block{header}",
+            phi.as_u32()
+        );
+        let sum = out_lines
+            .iter()
+            .find(|line| line.starts_with(&format!("v{}.", step.as_u32())));
+        assert!(
+            sum.is_some_and(|line| line.contains(&format!(" v{} ", phi.as_u32()))),
+            "{name}: v{} is not the sum of v{}",
+            step.as_u32(),
+            phi.as_u32()
+        );
+        assert_eq!(
+            family.step_bytes,
+            family.coeff_bytes * family.step,
+            "{name}: v{}",
+            phi.as_u32()
+        );
+        // A value of the step input, or of a recurrence the step made before.
+        let known = |value: ValueId| values.contains(&value.as_u32()) || made.contains(&value);
+        assert!(known(family.iv), "{name}: v{}", family.iv.as_u32());
+        for operand in [Some(&family.init), family.base.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if let GvnOperand::Value(value) = operand {
+                assert!(known(*value), "{name}: v{}", value.as_u32());
+            }
+        }
+        for user in &family.users {
+            assert!(insts.contains(&user.inst) && known(user.old_addr), "{name}");
+            let line = out_blocks
+                .iter()
+                .zip(&output.insts)
+                .flat_map(|((_, lines), insts)| lines.iter().zip(insts))
+                .find(|(_, inst)| **inst == user.inst)
+                .map(|(line, _)| *line)
+                .expect("a user of the output");
+            let phi = format!("v{}", phi.as_u32());
+            let words = |text: &str| {
+                text.split([' ', ';'])
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            };
+            // The address is the phi, or the phi plus or minus the offset.
+            let reads = words(line).contains(&phi)
+                || words(line).iter().any(|word| {
+                    let def = out_lines
+                        .iter()
+                        .find(|def| def.starts_with(&format!("{word}.")));
+                    def.is_some_and(|def| {
+                        def.contains(&format!(" = add {phi} "))
+                            || def.contains(&format!(" = sub {phi} "))
+                    })
+                });
+            assert!(reads, "{name}: {line} does not read {phi}");
+            assert_eq!(
+                user.offset_bytes == 0,
+                words(line).contains(&phi),
+                "{name}: {line}"
+            );
+        }
+        made.insert(phi);
     }
     let gvn_edges = gvn.flat_map(|gvn| {
         let preds = gvn.preds.iter().map(|&(block, slot, ..)| (block, slot));
@@ -925,6 +1012,14 @@ fn check_lowering(lowering: &SectionLowering) {
                 if step.kind == StepKind::Licm {
                     assert!(
                         !mem::take(&mut facts.hoists).is_empty(),
+                        "{at} {:?}",
+                        step.kind
+                    );
+                }
+                // An address that became a recurrence is listed with it.
+                if step.kind == StepKind::LoopStrengthReduce {
+                    assert!(
+                        !mem::take(&mut facts.strength).is_empty(),
                         "{at} {:?}",
                         step.kind
                     );
@@ -3102,5 +3197,43 @@ fn pre_machine_steps_record_the_statements_licm_hoists() {
         for step in cleanups.filter(|step| step.kind == StepKind::CfgCleanup) {
             assert!(step.funcs.iter().all(|func| func.facts.hoists.is_empty()));
         }
+    }
+}
+
+/// `%entry` sums the last four words of an eight-word array in a loop whose index falls: the
+/// address is `base + 224 - 32 * i` for the induction variable `i`, which `loop_strength_reduce`
+/// replaces with a phi that starts at the address of the last word and steps back 32 bytes.
+#[test]
+fn pre_machine_steps_record_the_strength_reduced_address() {
+    let source = fixture("lsr_reverse_sum");
+    for opt in [OptLevel::O1, OptLevel::Os, OptLevel::O2] {
+        let lowering = recorded_lowering(&source, opt);
+        let strength = &step_facts(&lowering, StepKind::LoopStrengthReduce, "entry").strength;
+        let [family] = &strength[..] else {
+            panic!("{opt:?}: {strength:?}")
+        };
+        assert_eq!(
+            (
+                family.step,
+                family.coeff_bytes,
+                family.const_bytes,
+                family.step_bytes
+            ),
+            (1, -32, 224, -32),
+            "{opt:?}"
+        );
+        assert_eq!(
+            family.init,
+            GvnOperand::Imm(Immediate::zero(Type::I256)),
+            "{opt:?}"
+        );
+        assert!(matches!(family.base, Some(GvnOperand::Value(_))), "{opt:?}");
+        assert_eq!(family.users.len(), 1, "{opt:?}");
+        assert_eq!(family.users[0].offset_bytes, 0, "{opt:?}");
+        let (before, after) = pass_texts(&lowering, MachinePassKind::LoopStrengthReduce, "entry");
+        assert_eq!(
+            after.matches(" = phi ").count(),
+            before.matches(" = phi ").count() + 1
+        );
     }
 }
