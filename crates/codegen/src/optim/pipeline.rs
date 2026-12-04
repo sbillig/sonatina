@@ -26,7 +26,7 @@ use crate::{
     compile::OptLevel,
     domtree::DomTree,
     loop_analysis::LoopTree,
-    object::lowering::StepKind,
+    object::lowering::{StepFacts, StepKind},
     transform::aggregate::{
         ObjectArgPromotion,
         object_arg_invariance::{FunctionArgInvariance, compute_arg_invariance},
@@ -1056,6 +1056,8 @@ fn run_pass(
     mut log: Option<&mut StepLog>,
 ) -> PassResult {
     let _span = trace_span!("sonatina.optim.pipeline.pass", pass = pass.as_str()).entered();
+    // The facts of the pass's step, for a pass that has some and takes one step.
+    let mut facts = None;
     let changed = match pass {
         Pass::LegalizeMultiResult => {
             let _span = trace_span!("sonatina.optim.pipeline.pass.legalize_multi_result").entered();
@@ -1256,7 +1258,18 @@ fn run_pass(
                 {
                     let _span = trace_span!("sonatina.optim.pipeline.range_branch_simplify.solve")
                         .entered();
-                    RangeBranchSimplify::new().run(func, &ctx.cfg, &ctx.domtree, &ctx.lpt)
+                    let (changed, ranges) = RangeBranchSimplify::new().run_recording(
+                        func,
+                        &ctx.cfg,
+                        &ctx.domtree,
+                        &ctx.lpt,
+                        log.is_some(),
+                    );
+                    facts = ranges.map(|ranges| StepFacts {
+                        ranges: Some(ranges),
+                        ..StepFacts::default()
+                    });
+                    changed
                 }
             }
         }
@@ -1423,7 +1436,7 @@ fn run_pass(
         _ => None,
     };
     if let Some(step) = step {
-        StepLog::step(&mut log, 0, step, func, None);
+        StepLog::step(&mut log, 0, step, func, facts);
     }
     PassResult::new(pass, changed)
 }

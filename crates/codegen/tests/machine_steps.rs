@@ -872,10 +872,14 @@ fn check_lowering(lowering: &SectionLowering) {
                     | StepKind::GvnRewrite
             );
             for func in &step.funcs {
-                let facts = StepFacts {
+                let mut facts = StepFacts {
                     finite_loops: Vec::new(),
                     ..func.facts.clone()
                 };
+                // A decided branch rests on the ranges of the function.
+                if step.kind == StepKind::RangeBranchSimplify {
+                    assert!(facts.ranges.take().is_some(), "{at} {:?}", step.kind);
+                }
                 assert!(
                     machine || facts == StepFacts::default(),
                     "{at} {:?}",
@@ -1151,6 +1155,20 @@ fn step_text<'a>(lowering: &'a SectionLowering, kind: StepKind, func: &str) -> &
         .flat_map(|step| &step.funcs)
         .find(|step| step.out.func == func)
         .map(|step| step.out.text.as_str())
+        .unwrap()
+}
+
+/// The facts of the first step of `kind` that lists `func`.
+fn step_facts<'a>(lowering: &'a SectionLowering, kind: StepKind, func: &str) -> &'a StepFacts {
+    lowering
+        .pre_machine_steps
+        .passes
+        .iter()
+        .flat_map(|pass| &pass.steps)
+        .filter(|step| step.kind == kind)
+        .flat_map(|step| &step.funcs)
+        .find(|step| step.out.func == func)
+        .map(|step| &step.facts)
         .unwrap()
 }
 
@@ -2960,4 +2978,38 @@ fn demanded_bits_of_a_masked_byte_store_are_a_post_fixpoint() {
 #[should_panic(expected = "needs 0xff")]
 fn demanded_bits_without_the_arguments_are_not() {
     check_masked_byte_store([0, 0, 255]);
+}
+
+/// `%revert__Error..` checks that 32 bytes after the pointer to a 32-byte
+/// `evm_malloc` do not wrap, which range analysis decides: `range_branch_simplify`
+/// makes the `br` a `jump`, drops the revert block, and lists the ranges of the
+/// function before, with a fact for each of its blocks.
+#[test]
+fn pre_machine_steps_record_the_ranges_of_a_range_branch() {
+    let source = fixture("fe_result_and_then_chain_while_loop_struct_repro_unoptimized");
+    let name = "revert__Error_hdf7f09d2a5744fe8__3dc0663d0c43952";
+    for opt in [OptLevel::O1, OptLevel::Os, OptLevel::O2] {
+        let lowering = recorded_lowering(&source, opt);
+        assert_eq!(
+            pass_steps(&lowering, MachinePassKind::RangeBranchSimplify),
+            [(StepKind::RangeBranchSimplify, vec![name])],
+            "{opt:?}"
+        );
+        let (before, after) = pass_texts(&lowering, MachinePassKind::RangeBranchSimplify, name);
+        let blocks = block_lines(before).len();
+        assert_eq!(blocks, 6, "{opt:?}: {before}");
+        assert_eq!(
+            before.matches(" br ").count(),
+            after.matches(" br ").count() + 1
+        );
+        let facts = step_facts(&lowering, StepKind::RangeBranchSimplify, name);
+        let ranges = facts.ranges.as_ref().unwrap();
+        assert_eq!(
+            ranges.entry.len() + ranges.unreachable.len(),
+            blocks,
+            "{opt:?}"
+        );
+        assert_eq!(ranges.guarded_subs, [], "{opt:?}");
+        assert_eq!(facts.known_bits, [], "{opt:?}");
+    }
 }

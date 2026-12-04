@@ -4,6 +4,7 @@ use crate::{
     cfg_edit::CfgEditor,
     domtree::DomTree,
     loop_analysis::LoopTree,
+    object::lowering::RangeFacts,
     range_analysis::{RangeAnalysis, RangeEnv, condition_truth_in_env},
 };
 
@@ -31,8 +32,21 @@ impl RangeBranchSimplify {
         dom: &DomTree,
         lpt: &LoopTree,
     ) -> bool {
+        self.run_recording(func, cfg, dom, lpt, false).0
+    }
+
+    /// As `run`. If `record` and some branch is decided, also the solution of
+    /// range analysis for `func` as it was before the rewrites.
+    pub(crate) fn run_recording(
+        &mut self,
+        func: &mut Function,
+        cfg: &ControlFlowGraph,
+        dom: &DomTree,
+        lpt: &LoopTree,
+        record: bool,
+    ) -> (bool, Option<RangeFacts>) {
         if !has_conditional_branch(func) {
-            return false;
+            return (false, None);
         }
 
         self.plans.clear();
@@ -62,10 +76,11 @@ impl RangeBranchSimplify {
         }
 
         if self.plans.is_empty() {
-            return false;
+            return (false, None);
         }
 
-        apply_plans(func, &self.plans)
+        let facts = record.then(|| analysis.export(func));
+        (apply_plans(func, &self.plans), facts)
     }
 }
 
@@ -140,4 +155,120 @@ fn apply_plans(func: &mut Function, plans: &[RewritePlan]) -> bool {
     }
 
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use sonatina_ir::{U256, ir_writer::FuncWriter, module::FuncRef};
+    use sonatina_parser::{ParsedModule, parse_module};
+
+    use super::*;
+
+    /// `%f` tests `32 > x + 32` after a check that `x + 32` does not wrap, which
+    /// decides it.
+    const CHECKED_SUM: &str = r#"
+target = "evm-ethereum-osaka"
+
+func public %f(v0.i256) -> i256 {
+    block0:
+        v1.i256 = add 32.i256 v0;
+        v2.i1 = lt v1 32.i256;
+        br v2 block1 block2;
+
+    block1:
+        evm_revert 0.i256 0.i256;
+
+    block2:
+        v3.i1 = gt 32.i256 v1;
+        br v3 block1 block3;
+
+    block3:
+        return v1;
+}
+"#;
+
+    fn parse(source: &str) -> (ParsedModule, FuncRef) {
+        let parsed = parse_module(source).expect("module parses");
+        let func_ref = parsed.module.funcs()[0];
+        (parsed, func_ref)
+    }
+
+    fn run(
+        parsed: &ParsedModule,
+        func_ref: FuncRef,
+        record: bool,
+    ) -> (bool, Option<RangeFacts>, String) {
+        parsed.module.func_store.modify(func_ref, |func| {
+            let mut cfg = ControlFlowGraph::new();
+            cfg.compute(func);
+            let mut dom = DomTree::new();
+            dom.compute(&cfg);
+            let mut lpt = LoopTree::new();
+            lpt.compute(&cfg, &dom);
+            let (changed, facts) =
+                RangeBranchSimplify::new().run_recording(func, &cfg, &dom, &lpt, record);
+            (
+                changed,
+                facts,
+                FuncWriter::new(func_ref, func).dump_string(),
+            )
+        })
+    }
+
+    #[test]
+    fn records_the_ranges_of_the_function_before_the_rewrite() {
+        let (parsed, func_ref) = parse(CHECKED_SUM);
+        let sum = parsed.debug.value(func_ref, "v1").unwrap();
+        let (changed, facts, dumped) = run(&parsed, func_ref, true);
+        assert!(changed);
+        assert_eq!(dumped.matches(" br ").count(), 1, "{dumped}");
+
+        // The facts are of the function before: every block, the deleted one too.
+        let ranges = facts.expect("a decided branch lists the ranges");
+        assert_eq!(ranges.entry.len() + ranges.unreachable.len(), 4);
+        assert!(ranges.unreachable.is_empty());
+        assert!(ranges.guarded_subs.is_empty());
+        // The sum is at least 32 in the block that tests it and the one after.
+        let at_least = ranges.entry.iter().flat_map(|(block, env)| {
+            let sums = env.iter().filter(|range| range.value == sum);
+            sums.map(move |range| (block.0, range.unsigned.0))
+        });
+        assert!(
+            at_least.eq([(2, U256::from(32u8)), (3, U256::from(32u8))]),
+            "{ranges:?}"
+        );
+    }
+
+    #[test]
+    fn records_nothing_unless_asked() {
+        let (parsed, func_ref) = parse(CHECKED_SUM);
+        let (changed, facts, dumped) = run(&parsed, func_ref, false);
+        assert!(changed);
+        assert_eq!(facts, None);
+        assert_eq!(dumped.matches(" br ").count(), 1, "{dumped}");
+    }
+
+    #[test]
+    fn records_nothing_without_a_decided_branch() {
+        let (parsed, func_ref) = parse(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %f(v0.i256, v1.i256) -> i256 {
+    block0:
+        v2.i1 = lt v0 v1;
+        br v2 block1 block2;
+
+    block1:
+        return v0;
+
+    block2:
+        return v1;
+}
+"#,
+        );
+        let (changed, facts, _) = run(&parsed, func_ref, true);
+        assert!(!changed);
+        assert_eq!(facts, None);
+    }
 }

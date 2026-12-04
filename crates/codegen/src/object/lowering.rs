@@ -346,7 +346,7 @@ pub struct StepFacts {
     /// For `GvnPrune` and `GvnRewrite`.
     pub gvn: Option<GvnFacts>,
     /// For a `KnownBitsSimplify` round with a rewrite that may rest on a
-    /// range fact.
+    /// range fact, and a `RangeBranchSimplify` step that decides a branch.
     pub ranges: Option<RangeFacts>,
 }
 
