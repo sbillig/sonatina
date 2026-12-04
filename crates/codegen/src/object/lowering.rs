@@ -384,8 +384,8 @@ pub struct FiniteLoop {
     pub exit: BlockId,
 }
 
-/// The statements `Licm` moved out of a loop to its preheader, which a pass
-/// over an enclosing loop may move on.
+/// The statements `Licm` moved out of one loop to its preheader. A later hoist
+/// out of an enclosing loop may move them on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoopHoist {
     /// The loop's header, a block of the function before the step.
@@ -410,8 +410,8 @@ pub struct Hoisted {
     pub why: HoistReason,
 }
 
-/// Why a statement may run in the preheader, which runs where the statement
-/// did not when the loop's first iteration does not reach it.
+/// Why a statement may run in the preheader, where it runs once each time the
+/// loop is entered, though an iteration may not have run it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HoistReason {
     /// A read of an object that no write in the loop reaches.
