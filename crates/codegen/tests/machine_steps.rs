@@ -24,8 +24,8 @@ use sonatina_codegen::{
     object::{
         ObjectArtifact,
         lowering::{
-            FuncSnap, GvnOperand, GvnTerm, HoistReason, MachinePass, MachinePassKind, MachineSteps,
-            SectionLowering, StepFacts, StepKind,
+            AvailSource, FuncSnap, GvnOperand, GvnTerm, HoistReason, MachinePass, MachinePassKind,
+            MachineSteps, SectionLowering, StepFacts, StepKind, StoreRemoval,
         },
     },
 };
@@ -503,6 +503,45 @@ fn check_facts(input: &FuncSnap, output: &FuncSnap, facts: &StepFacts, machine: 
                     hoisted.from.0
                 ),
                 Some(before) => assert_eq!(before, hoisted.from.0, "{name}: {:?}", hoisted.inst),
+            }
+        }
+    }
+    // What `LoadStore` removed: the instructions the step output lacks, which the step input has,
+    // and the values and accesses that justify it are of the input.
+    if let Some(load_store) = &facts.load_store {
+        let input_insts: BTreeSet<InstId> = input.insts.iter().flatten().copied().collect();
+        let output_insts: BTreeSet<InstId> = output.insts.iter().flatten().copied().collect();
+        let loads = load_store.forwarded.iter().map(|forwarded| forwarded.load);
+        let stores = load_store.removed_stores.iter().map(|removed| removed.inst);
+        let removed: BTreeSet<_> = loads
+            .chain(stores)
+            .chain(load_store.dead_mallocs.iter().copied())
+            .collect();
+        let gone: BTreeSet<_> = input_insts.difference(&output_insts).copied().collect();
+        assert_eq!(removed, gone, "{name}");
+        let sources = load_store
+            .forwarded
+            .iter()
+            .map(|forwarded| (forwarded.value, forwarded.source))
+            .chain(
+                load_store
+                    .removed_stores
+                    .iter()
+                    .filter_map(|removed| match removed.why {
+                        StoreRemoval::Redundant { value, source } => Some((value, source)),
+                        StoreRemoval::Dead => None,
+                    }),
+            );
+        for (value, source) in sources {
+            if let GvnOperand::Value(value) = value {
+                assert!(
+                    values.contains(&value.as_u32()),
+                    "{name}: v{}",
+                    value.as_u32()
+                );
+            }
+            if let AvailSource::Store(inst) | AvailSource::Load(inst) = source {
+                assert!(input_insts.contains(&inst), "{name}: {inst:?}");
             }
         }
     }
@@ -1015,6 +1054,10 @@ fn check_lowering(lowering: &SectionLowering) {
                         "{at} {:?}",
                         step.kind
                     );
+                }
+                // What the memory cleanup removed is listed.
+                if step.kind == StepKind::LoadStore {
+                    assert!(facts.load_store.take().is_some(), "{at} {:?}", step.kind);
                 }
                 // An address that became a recurrence is listed with it.
                 if step.kind == StepKind::LoopStrengthReduce {
@@ -3235,5 +3278,71 @@ fn pre_machine_steps_record_the_strength_reduced_address() {
             after.matches(" = phi ").count(),
             before.matches(" = phi ").count() + 1
         );
+    }
+}
+
+/// The facts of the first step of the pass `at` of `pre_machine_steps` that lists `func`.
+fn facts_at<'a>(lowering: &'a SectionLowering, at: usize, func: &str) -> &'a StepFacts {
+    let steps = &lowering.pre_machine_steps.passes[at].steps;
+    let step = steps.iter().flat_map(|step| &step.funcs);
+    &step
+        .into_iter()
+        .find(|step| step.out.func == func)
+        .unwrap()
+        .facts
+}
+
+/// `%entry` stores constants to two arrays and reads them back in the arms of a loop: the
+/// raw memory cleanup replaces each load with the constant its store wrote, and the stores,
+/// which nothing reads then, go. The step lists each load with its store, and each store as
+/// dead.
+#[test]
+fn pre_machine_steps_record_what_load_store_removes() {
+    let source = fixture("fe_commutative_branch_array5_loop_regression");
+    for opt in [OptLevel::O1, OptLevel::Os, OptLevel::O2] {
+        let lowering = recorded_lowering(&source, opt);
+        let facts = facts_at(&lowering, 51, "entry")
+            .load_store
+            .as_ref()
+            .unwrap();
+        assert_eq!(facts.dead_mallocs, [], "{opt:?}");
+        assert_eq!(facts.forwarded.len(), 10, "{opt:?}");
+        let dead: BTreeSet<_> = facts
+            .removed_stores
+            .iter()
+            .inspect(|removed| assert_eq!(removed.why, StoreRemoval::Dead, "{opt:?}"))
+            .map(|removed| removed.inst)
+            .collect();
+        for forwarded in &facts.forwarded {
+            assert!(matches!(forwarded.value, GvnOperand::Imm(_)), "{opt:?}");
+            let AvailSource::Store(store) = forwarded.source else {
+                panic!("{opt:?}: {forwarded:?}")
+            };
+            assert!(dead.contains(&store), "{opt:?}: {forwarded:?}");
+        }
+    }
+}
+
+/// `%main_root` of the regression forwards one load from the entry of its block, and others
+/// from the stores before them, in the first memory cleanup.
+#[test]
+fn pre_machine_steps_record_where_load_store_found_the_value() {
+    let source = fixture("chz_castling_rights_gvn_regression");
+    for opt in [OptLevel::O1, OptLevel::Os, OptLevel::O2] {
+        let lowering = recorded_lowering(&source, opt);
+        let facts = facts_at(&lowering, 34, "main_root")
+            .load_store
+            .as_ref()
+            .unwrap();
+        let sources: BTreeSet<_> = facts
+            .forwarded
+            .iter()
+            .map(|forwarded| match forwarded.source {
+                AvailSource::Store(_) => "store",
+                AvailSource::Load(_) => "load",
+                AvailSource::Entry => "entry",
+            })
+            .collect();
+        assert_eq!(sources, BTreeSet::from(["entry", "store"]), "{opt:?}");
     }
 }

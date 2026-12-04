@@ -1116,11 +1116,13 @@ fn run_pass(
                 let _span = trace_span!("sonatina.optim.pipeline.load_store.compute_cfg").entered();
                 ctx.cfg.compute(func);
             }
-            let mut solver = LoadStoreSolver::new();
-            {
+            let mut solver = LoadStoreSolver::recording(log.is_some());
+            let changed = {
                 let _span = trace_span!("sonatina.optim.pipeline.load_store.solve").entered();
                 solver.run_with_effects(func, &mut ctx.cfg, object_effects)
-            }
+            };
+            facts = solver.take_facts();
+            changed
         }
         Pass::ScalarCanonicalize => {
             let _span = trace_span!("sonatina.optim.pipeline.pass.scalar_canonicalize").entered();

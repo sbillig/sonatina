@@ -9,7 +9,7 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use sonatina_ir::{
-    AccessKind, AccessLoc, Function, I256, Immediate, Type,
+    AccessKind, AccessLoc, Function, I256, Immediate, InstId, Type,
     inst::{
         BinaryInstKind, CastInstKind, InstClassKind, control_flow::Return, data::Mstore, downcast,
         evm::EvmMalloc,
@@ -30,21 +30,23 @@ fn lies_in_scratch(addr: Immediate, bytes: i64) -> bool {
     addr >= I256::zero() && addr < I256::from(slot) && bytes <= slot - addr.trunc_to_i64()
 }
 
-pub(super) fn eliminate_dead_mallocs(func: &mut Function) -> bool {
+/// Removes the dead allocations and returns the instructions it removed, in
+/// the order of the function, or none.
+pub(super) fn eliminate_dead_mallocs(func: &mut Function) -> Vec<InstId> {
     let mut sizes = FxHashMap::default();
     for inst in func.layout.iter_all_insts() {
         if let Some(malloc) = func.dfg.downcast::<&EvmMalloc>(inst) {
             let Some(size) = func.dfg.value_imm(*malloc.size()).map(|imm| imm.as_i256()) else {
-                return false;
+                return Vec::new();
             };
             if size <= I256::zero() || size > I256::from(i64::MAX) {
-                return false;
+                return Vec::new();
             }
             sizes.insert(inst, size.trunc_to_i64());
         }
     }
     if sizes.is_empty() {
-        return false;
+        return Vec::new();
     }
 
     let insts: Vec<_> = func.layout.iter_all_insts().collect();
@@ -68,7 +70,7 @@ pub(super) fn eliminate_dead_mallocs(func: &mut Function) -> bool {
             || downcast::<&Return>(func.inst_set(), data).is_some()
         {
             // A caller can observe the allocator or memory after an internal return.
-            return false;
+            return Vec::new();
         }
         if sizes.contains_key(&inst) {
             continue;
@@ -89,15 +91,15 @@ pub(super) fn eliminate_dead_mallocs(func: &mut Function) -> bool {
                 }
                 AccessLoc::LinearRange { addr, len } => {
                     let Some(bytes) = func.dfg.value_imm(len).map(|imm| imm.as_i256()) else {
-                        return false;
+                        return Vec::new();
                     };
                     if bytes < I256::zero() || bytes > I256::from(i64::MAX) {
-                        return false;
+                        return Vec::new();
                     }
                     (addr, bytes.trunc_to_i64())
                 }
                 // Includes MSIZE, free-pointer access and unknown call effects.
-                _ => return false,
+                _ => return Vec::new(),
             };
             if bytes == 0
                 || func
@@ -108,14 +110,14 @@ pub(super) fn eliminate_dead_mallocs(func: &mut Function) -> bool {
                 continue;
             }
             let Some(&(base, offset)) = derived.get(&addr) else {
-                return false;
+                return Vec::new();
             };
             if offset < 0
                 || offset
                     .checked_add(bytes)
                     .is_none_or(|end| end > sizes[&base])
             {
-                return false;
+                return Vec::new();
             }
             *address_uses.entry(addr).or_insert(0usize) += 1;
             match access.kind {
@@ -136,7 +138,7 @@ pub(super) fn eliminate_dead_mallocs(func: &mut Function) -> bool {
             && derived.contains_key(store.value())
         {
             let Some(&target) = stores.get(&inst) else {
-                return false;
+                return Vec::new();
             };
             pointer_stores.push(target);
             *address_uses.entry(*store.value()).or_insert(0) += 1;
@@ -162,17 +164,17 @@ pub(super) fn eliminate_dead_mallocs(func: &mut Function) -> bool {
                     .iter()
                     .any(|&value| func.dfg.value_ty(value) != Type::I256)
             {
-                return false;
+                return Vec::new();
             }
             continue;
         }
         for value in data.collect_values() {
             if derived.contains_key(&value) {
                 let Some(uses) = address_uses.get_mut(&value) else {
-                    return false;
+                    return Vec::new();
                 };
                 if *uses == 0 {
-                    return false;
+                    return Vec::new();
                 }
                 *uses -= 1;
             }
@@ -181,7 +183,7 @@ pub(super) fn eliminate_dead_mallocs(func: &mut Function) -> bool {
     // A pointer serialized into readable memory observes its numeric address;
     // even an otherwise dead earlier malloc could change that address.
     if pointer_stores.iter().any(|target| live.contains(target)) {
-        return false;
+        return Vec::new();
     }
     let dead: FxHashSet<_> = sizes
         .keys()
@@ -189,7 +191,7 @@ pub(super) fn eliminate_dead_mallocs(func: &mut Function) -> bool {
         .filter(|base| !live.contains(base))
         .collect();
     if dead.is_empty() {
-        return false;
+        return Vec::new();
     }
     // Collect the closed dead set, including derived address arithmetic.
     let mut remove: FxHashSet<_> = stores
@@ -216,7 +218,7 @@ pub(super) fn eliminate_dead_mallocs(func: &mut Function) -> bool {
     // Textual block order need not follow dominance. Untrack the entire closed
     // dead set before deleting definitions, regardless of where its users occur.
     func.erase_insts(&remove);
-    true
+    remove
 }
 
 #[cfg(test)]
@@ -252,7 +254,9 @@ mod tests {
             .into_iter()
             .find(|&f| module.ctx.func_sig(f, |sig| sig.name() == "f"))
             .unwrap();
-        let changed = module.func_store.modify(f, eliminate_dead_mallocs);
+        let changed = module
+            .func_store
+            .modify(f, |func| !eliminate_dead_mallocs(func).is_empty());
         let after = verify_module(&module, &config);
         assert!(!after.has_errors(), "{after}");
         let dumped = module

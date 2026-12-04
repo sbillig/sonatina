@@ -16,7 +16,13 @@ use sonatina_ir::{
 };
 
 use super::dead_malloc::eliminate_dead_mallocs;
-use crate::transform::aggregate::{MemoryReach, ObjectEffectSummaryMap, RawObjectAccesses};
+use crate::{
+    object::lowering::{
+        AvailSource, ForwardedLoad, GvnOperand, LoadStoreFacts, RemovedStore, StepFacts,
+        StoreRemoval,
+    },
+    transform::aggregate::{MemoryReach, ObjectEffectSummaryMap, RawObjectAccesses},
+};
 
 mod absolute;
 use absolute::{AbsoluteLocations, absolute_interval};
@@ -312,12 +318,49 @@ fn retain_linear_map_in_space<F>(
     });
 }
 
+/// What the rewriting walk of a block records: where each location's value
+/// came from, and what it removed.
+struct ForwardLog<'a> {
+    /// The latest access of each location the block made available, with the
+    /// value: a location the block did not access came from its entry.
+    origin: FxHashMap<TrackedLocKey, (ValueId, AvailSource)>,
+    facts: &'a mut LoadStoreFacts,
+}
+
+impl ForwardLog<'_> {
+    fn source(&self, key: &TrackedLocKey, value: ValueId) -> AvailSource {
+        match self.origin.get(key) {
+            Some(&(origin, source)) if origin == value => source,
+            _ => AvailSource::Entry,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
-pub struct LoadStoreSolver;
+pub struct LoadStoreSolver {
+    /// What the run removed, if it records.
+    facts: Option<LoadStoreFacts>,
+}
 
 impl LoadStoreSolver {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// A solver that records what it removes if `record`.
+    pub(crate) fn recording(record: bool) -> Self {
+        Self {
+            facts: record.then(LoadStoreFacts::default),
+        }
+    }
+
+    /// The facts of the run, if it records and removed something.
+    pub(crate) fn take_facts(&mut self) -> Option<StepFacts> {
+        let facts = self.facts.take()?;
+        (facts != LoadStoreFacts::default()).then(|| StepFacts {
+            load_store: Some(facts),
+            ..StepFacts::default()
+        })
     }
 
     pub fn run(&mut self, func: &mut Function, cfg: &mut ControlFlowGraph) -> bool {
@@ -341,7 +384,11 @@ impl LoadStoreSolver {
             let mut changed = self.run_forward(func, cfg, &mut analysis, &objects);
             cfg.compute(func);
             changed |= self.run_backward(func, cfg, &mut analysis, &objects);
-            changed |= eliminate_dead_mallocs(func);
+            let dead_mallocs = eliminate_dead_mallocs(func);
+            changed |= !dead_mallocs.is_empty();
+            if let Some(facts) = &mut self.facts {
+                facts.dead_mallocs.extend(dead_mallocs);
+            }
 
             if !changed {
                 return changed_any;
@@ -417,7 +464,7 @@ impl LoadStoreSolver {
                     if !func.layout.is_inst_inserted(inst) {
                         continue;
                     }
-                    transfer_forward(func, inst, analysis, objects, &mut state, false);
+                    transfer_forward(func, inst, analysis, objects, &mut state, false, None);
                 }
 
                 if !out_valid[block] || state != out_states[block] {
@@ -438,12 +485,24 @@ impl LoadStoreSolver {
             // Earlier blocks may have deleted values present in the dataflow facts.
             // Prune once here, then validate individual forwarding candidates below.
             prune_dead_avail_state(func, analysis, &mut state);
+            let mut log = self.facts.as_mut().map(|facts| ForwardLog {
+                origin: FxHashMap::default(),
+                facts,
+            });
             let insts: Vec<_> = func.layout.iter_inst(block).collect();
             for inst in insts {
                 if !func.layout.is_inst_inserted(inst) {
                     continue;
                 }
-                if transfer_forward(func, inst, analysis, objects, &mut state, true) {
+                if transfer_forward(
+                    func,
+                    inst,
+                    analysis,
+                    objects,
+                    &mut state,
+                    true,
+                    log.as_mut(),
+                ) {
                     changed = true;
                 }
             }
@@ -537,6 +596,13 @@ impl LoadStoreSolver {
                     true,
                 ) {
                     changed = true;
+                    // Only a removed store returns true.
+                    if let Some(recorded) = &mut self.facts {
+                        recorded.removed_stores.push(RemovedStore {
+                            inst,
+                            why: StoreRemoval::Dead,
+                        });
+                    }
                 }
             }
         }
@@ -735,6 +801,7 @@ fn transfer_forward(
     objects: &RawObjectAccesses,
     state: &mut AvailState,
     rewrite: bool,
+    mut log: Option<&mut ForwardLog>,
 ) -> bool {
     let effects = memory_effects(func, inst, objects);
 
@@ -747,6 +814,14 @@ fn transfer_forward(
                     .dfg
                     .inst_result(inst)
                     .expect("forwardable reads must produce a result");
+                if let Some(log) = log.as_deref_mut() {
+                    let source = log.source(&key, known);
+                    log.facts.forwarded.push(ForwardedLoad {
+                        load: inst,
+                        value: GvnOperand::of(func, known),
+                        source,
+                    });
+                }
                 func.dfg.change_to_alias(result, known);
                 remove_inst(func, inst);
                 analysis.clear();
@@ -759,6 +834,10 @@ fn transfer_forward(
             .dfg
             .inst_result(inst)
             .expect("forwardable reads must produce a result");
+        if let Some(log) = log.as_deref_mut() {
+            log.origin
+                .insert(key.clone(), (result, AvailSource::Load(inst)));
+        }
         state.exact.insert(key, result);
     }
 
@@ -792,10 +871,24 @@ fn transfer_forward(
         };
 
         if state.exact.get(&key) == Some(&stored_value) && store_is_removable(func, inst) {
+            if rewrite && let Some(log) = log.as_deref_mut() {
+                let source = log.source(&key, stored_value);
+                log.facts.removed_stores.push(RemovedStore {
+                    inst,
+                    why: StoreRemoval::Redundant {
+                        value: GvnOperand::of(func, stored_value),
+                        source,
+                    },
+                });
+            }
             return remove_store(func, inst, analysis, rewrite);
         }
 
         kill_aliasing_key(state, analysis, &key);
+        if let Some(log) = log.as_deref_mut() {
+            log.origin
+                .insert(key.clone(), (stored_value, AvailSource::Store(inst)));
+        }
         state.exact.insert(key, stored_value);
     }
 
@@ -1441,8 +1534,219 @@ block0:
             &RawObjectAccesses::default(),
             &mut state,
             true,
+            None,
         ));
         assert!(builder.func.layout.is_inst_inserted(live_inst));
         assert_eq!(state.exact.get(&key), Some(&live_load));
+    }
+
+    /// Runs the recording solver on `%f` of `body`: what it records, the instructions of the
+    /// function in layout order, the values of `names`. What it removed is what it records.
+    fn record(body: &str, names: &[&str]) -> (LoadStoreFacts, Vec<InstId>, Vec<ValueId>) {
+        let parsed =
+            sonatina_parser::parse_module(&format!("target = \"evm-ethereum-osaka\"\n{body}"))
+                .expect("parse");
+        let func_ref = parsed.module.funcs()[0];
+        let values: Vec<_> = names
+            .iter()
+            .map(|name| parsed.debug.value(func_ref, name).unwrap())
+            .collect();
+        let (facts, before, after) = parsed.module.func_store.modify(func_ref, |func| {
+            let before: Vec<_> = func.layout.iter_all_insts().collect();
+            let mut cfg = ControlFlowGraph::new();
+            cfg.compute(func);
+            let mut solver = LoadStoreSolver::recording(true);
+            solver.run_with_effects(func, &mut cfg, None);
+            let after: FxHashSet<_> = func.layout.iter_all_insts().collect();
+            (solver.take_facts(), before, after)
+        });
+        let facts = facts.and_then(|facts| facts.load_store).unwrap_or_default();
+        let listed: FxHashSet<_> = facts
+            .forwarded
+            .iter()
+            .map(|forwarded| forwarded.load)
+            .chain(facts.removed_stores.iter().map(|removed| removed.inst))
+            .chain(facts.dead_mallocs.iter().copied())
+            .collect();
+        let removed: FxHashSet<_> = before
+            .iter()
+            .copied()
+            .filter(|inst| !after.contains(inst))
+            .collect();
+        assert_eq!(removed, listed);
+        (facts, before, values)
+    }
+
+    #[test]
+    fn records_a_load_forwarded_from_a_store_and_the_store_it_leaves_dead() {
+        let (facts, insts, values) = record(
+            r#"
+func public %f(v0.i256) -> i256 {
+block0:
+    v1.*i256 = alloca i256;
+    mstore v1 v0 i256;
+    v2.i256 = mload v1 i256;
+    return v2;
+}
+"#,
+            &["v0"],
+        );
+        assert_eq!(
+            facts.forwarded,
+            [ForwardedLoad {
+                load: insts[2],
+                value: GvnOperand::Value(values[0]),
+                source: AvailSource::Store(insts[1]),
+            }]
+        );
+        assert_eq!(
+            facts.removed_stores,
+            [RemovedStore {
+                inst: insts[1],
+                why: StoreRemoval::Dead
+            }]
+        );
+        assert_eq!(facts.dead_mallocs, []);
+    }
+
+    #[test]
+    fn records_a_load_forwarded_from_a_load() {
+        let (facts, insts, values) = record(
+            r#"
+func public %f(v0.*i256) -> i256 {
+block0:
+    v1.i256 = mload v0 i256;
+    v2.i256 = mload v0 i256;
+    v3.i256 = add v1 v2;
+    return v3;
+}
+"#,
+            &["v1"],
+        );
+        assert_eq!(
+            facts.forwarded,
+            [ForwardedLoad {
+                load: insts[1],
+                value: GvnOperand::Value(values[0]),
+                source: AvailSource::Load(insts[0]),
+            }]
+        );
+        assert_eq!(facts.removed_stores, []);
+    }
+
+    #[test]
+    fn records_a_load_forwarded_from_the_entry_of_its_block() {
+        let (facts, insts, values) = record(
+            r#"
+func public %f(v0.*i256) -> i256 {
+block0:
+    v1.i256 = mload v0 i256;
+    jump block1;
+
+block1:
+    v2.i256 = mload v0 i256;
+    v3.i256 = add v1 v2;
+    return v3;
+}
+"#,
+            &["v1"],
+        );
+        assert_eq!(
+            facts.forwarded,
+            [ForwardedLoad {
+                load: insts[2],
+                value: GvnOperand::Value(values[0]),
+                source: AvailSource::Entry,
+            }]
+        );
+    }
+
+    #[test]
+    fn records_a_store_of_the_value_its_location_holds() {
+        let (facts, insts, values) = record(
+            r#"
+func public %f(v0.*i256) -> i256 {
+block0:
+    v1.i256 = mload v0 i256;
+    mstore v0 v1 i256;
+    return v1;
+}
+"#,
+            &["v1"],
+        );
+        assert_eq!(facts.forwarded, []);
+        assert_eq!(
+            facts.removed_stores,
+            [RemovedStore {
+                inst: insts[1],
+                why: StoreRemoval::Redundant {
+                    value: GvnOperand::Value(values[0]),
+                    source: AvailSource::Load(insts[0]),
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn keeps_the_value_of_a_store_a_call_may_read() {
+        let (facts, ..) = record(
+            r#"
+declare external %callee(*i256);
+
+func public %f(v0.i256) -> i256 {
+block0:
+    v1.*i256 = alloca i256;
+    mstore v1 v0 i256;
+    call %callee v1;
+    v2.i256 = mload v1 i256;
+    return v2;
+}
+"#,
+            &[],
+        );
+        assert_eq!(facts, LoadStoreFacts::default());
+    }
+
+    #[test]
+    fn records_the_instructions_of_a_dead_malloc() {
+        let (facts, insts, _) = record(
+            r#"
+func public %f(v0.i256) {
+block0:
+    v1.*i8 = evm_malloc 32.i256;
+    v2.i256 = ptr_to_int v1 i256;
+    mstore v2 17.i256 i256;
+    evm_stop;
+}
+"#,
+            &[],
+        );
+        assert!(facts.dead_mallocs.contains(&insts[0]), "{facts:?}");
+    }
+
+    #[test]
+    fn records_nothing_unless_asked() {
+        let parsed = sonatina_parser::parse_module(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %f(v0.*i256) -> i256 {
+block0:
+    v1.i256 = mload v0 i256;
+    v2.i256 = mload v0 i256;
+    v3.i256 = add v1 v2;
+    return v3;
+}
+"#,
+        )
+        .expect("parse");
+        let func_ref = parsed.module.funcs()[0];
+        parsed.module.func_store.modify(func_ref, |func| {
+            let mut cfg = ControlFlowGraph::new();
+            cfg.compute(func);
+            let mut solver = LoadStoreSolver::recording(false);
+            assert!(solver.run_with_effects(func, &mut cfg, None));
+            assert!(solver.take_facts().is_none());
+        });
     }
 }

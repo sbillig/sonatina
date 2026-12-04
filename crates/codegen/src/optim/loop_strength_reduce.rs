@@ -317,10 +317,7 @@ impl LoopStrengthReduce {
                     offset_bytes: user.offset_bytes,
                 });
             }
-            let operand = |value| match func.dfg.value_imm(value) {
-                Some(imm) => GvnOperand::Imm(imm),
-                None => GvnOperand::Value(value),
-            };
+            let operand = |value| GvnOperand::of(func, value);
             families.push(StrengthFamily {
                 header: addr_plan.header,
                 latch: addr_plan.latch,

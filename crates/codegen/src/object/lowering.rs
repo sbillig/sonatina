@@ -36,7 +36,7 @@
 //! `FuncLowering::lowered_blocks` maps each source block to the block of
 //! the lowered machine IR lowering made for it.
 
-use sonatina_ir::{BlockId, I256, Immediate, InstId, U256, ValueId, module::FuncRef};
+use sonatina_ir::{BlockId, Function, I256, Immediate, InstId, U256, ValueId, module::FuncRef};
 
 use super::SymbolDef;
 use crate::isa::evm::LateCleanupProfile;
@@ -354,6 +354,8 @@ pub struct StepFacts {
     /// For a `LoopStrengthReduce` step: the address recurrences it made, in
     /// the order it did.
     pub strength: Vec<StrengthFamily>,
+    /// For a `LoadStore` step that changed the function.
+    pub load_store: Option<LoadStoreFacts>,
 }
 
 /// The solution of SCCP. A value without a constant may be anything.
@@ -472,6 +474,60 @@ pub struct StrengthUser {
     pub offset_bytes: i64,
 }
 
+/// What a `LoadStore` step removed, in the order it did, of the function
+/// before it: it makes no instruction or value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoadStoreFacts {
+    /// The loads whose result a value replaced.
+    pub forwarded: Vec<ForwardedLoad>,
+    /// The stores that were removed.
+    pub removed_stores: Vec<RemovedStore>,
+    /// The instructions the removal of dead `evm_malloc`s took with them,
+    /// in the order of the function: each `evm_malloc` of a dead allocation,
+    /// the address arithmetic derived from it and the stores into it.
+    pub dead_mallocs: Vec<InstId>,
+}
+
+/// A load that read the location of an earlier access, whose value is `value`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForwardedLoad {
+    pub load: InstId,
+    /// What replaced the load's result. It may be the result of a load that
+    /// an earlier entry replaced.
+    pub value: GvnOperand,
+    pub source: AvailSource,
+}
+
+/// Where the value a location holds came from: the last access of the
+/// location, on the way to the instruction, that made it available.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AvailSource {
+    /// A store of the value earlier in the block.
+    Store(InstId),
+    /// A load earlier in the block, whose result is the value.
+    Load(InstId),
+    /// The block's entry: the value was available there on every path.
+    Entry,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemovedStore {
+    pub inst: InstId,
+    pub why: StoreRemoval,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreRemoval {
+    /// It wrote what its location already held: `value`, from `source`.
+    Redundant {
+        value: GvnOperand,
+        source: AvailSource,
+    },
+    /// Nothing reads what it wrote before the location is written again or
+    /// no longer matters.
+    Dead,
+}
+
 /// The solution of GVN. A value without a class is in a class of its own.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GvnFacts {
@@ -522,6 +578,16 @@ pub enum GvnTerm {
 pub enum GvnOperand {
     Value(ValueId),
     Imm(Immediate),
+}
+
+impl GvnOperand {
+    /// `value` of `func` as the text names it: an immediate has no name, and
+    /// any other value, a global too, is listed by its id.
+    pub(crate) fn of(func: &Function, value: ValueId) -> Self {
+        func.dfg
+            .value_imm(value)
+            .map_or(Self::Value(value), Self::Imm)
+    }
 }
 
 /// The value is in both intervals, bounds included.
