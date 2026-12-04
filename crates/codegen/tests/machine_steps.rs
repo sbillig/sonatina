@@ -24,14 +24,15 @@ use sonatina_codegen::{
     object::{
         ObjectArtifact,
         lowering::{
-            AvailSource, FuncSnap, GvnOperand, GvnTerm, HoistReason, MachinePass, MachinePassKind,
-            MachineSteps, SectionLowering, StepFacts, StepKind, StoreRemoval,
+            AvailSource, FuncSnap, GvnFacts, GvnOperand, GvnTerm, HoistReason, MachinePass,
+            MachinePassKind, MachineSteps, SectionLowering, StepFacts, StepKind, StoreRemoval,
         },
     },
 };
 use sonatina_ir::{
     Function, Immediate, InstId, Type, U256, ValueId,
     inst::{BinaryInstKind, InstClassKind, UnaryInstKind, evm::EvmMstore8},
+    module::FuncRef,
 };
 use sonatina_parser::parse_module;
 use sonatina_verifier::{VerificationLevel, VerifierConfig, verify_module};
@@ -365,6 +366,27 @@ fn block_dests(text: &str) -> BTreeMap<u32, u32> {
             (*block, dests.count() as u32)
         })
         .collect()
+}
+
+/// Every value a `GvnRewrite` step removes was replaced by the facts' account: by the
+/// representative of its class, or by a phi the step inserted.
+fn check_gvn_replaced(input: &FuncSnap, output: &FuncSnap, facts: &StepFacts) {
+    let name = input.func.as_str();
+    let gvn = facts.gvn.as_ref().expect("a rewrite lists the GVN facts");
+    let replaced: BTreeSet<_> = gvn
+        .class
+        .iter()
+        .map(|(value, _)| value)
+        .chain(gvn.value_phis.iter().map(|(value, _)| value))
+        .map(|value| value.as_u32())
+        .collect();
+    let kept = func_values(&output.text);
+    for value in func_values(&input.text).difference(&kept) {
+        assert!(
+            replaced.contains(value),
+            "{name}: GVN removes v{value}, which neither `class` nor `value_phis` lists"
+        );
+    }
 }
 
 /// The instructions of block `block` in the text of `snap`.
@@ -914,6 +936,9 @@ fn check_steps(steps: &MachineSteps, ir: &str) {
                 // A function a later pass drops is not in `ir`.
                 let last = machine.get(name).map_or("", String::as_str);
                 check_facts(input, &func.out, &func.facts, ir, last);
+                if step.kind == StepKind::GvnRewrite {
+                    check_gvn_replaced(input, &func.out, &func.facts);
+                }
                 *input = &func.out;
                 check_snap(&func.out, defs.get_mut(name).unwrap());
             }
@@ -3345,4 +3370,50 @@ fn pre_machine_steps_record_where_load_store_found_the_value() {
             .collect();
         assert_eq!(sources, BTreeSet::from(["entry", "store"]), "{opt:?}");
     }
+}
+
+/// A function whose `v2` a step removed, and the step: `v2` was `v1 + 0`, so `v1` replaced it.
+fn removed_sum(gvn: GvnFacts) -> (FuncSnap, FuncSnap, StepFacts) {
+    let snap = |text: &str| FuncSnap {
+        func: "f".to_string(),
+        func_ref: FuncRef::from_u32(0),
+        text: text.to_string(),
+        insts: Vec::new(),
+    };
+    let input = "func public %f(v0.i256) -> i256 {\n    block0:\n        v1.i256 = add v0 1.i256;\n        v2.i256 = add v1 0.i256;\n        return v2;\n}\n";
+    let output = "func public %f(v0.i256) -> i256 {\n    block0:\n        v1.i256 = add v0 1.i256;\n        return v1;\n}\n";
+    let facts = StepFacts {
+        gvn: Some(gvn),
+        ..StepFacts::default()
+    };
+    (snap(input), snap(output), facts)
+}
+
+#[test]
+fn a_removed_value_in_the_class_facts_is_replaced() {
+    let class = vec![(
+        ValueId::from_u32(2),
+        GvnOperand::Value(ValueId::from_u32(1)),
+    )];
+    let (input, output, facts) = removed_sum(GvnFacts {
+        class,
+        ..GvnFacts::default()
+    });
+    check_gvn_replaced(&input, &output, &facts);
+}
+
+#[test]
+fn a_removed_value_in_the_phi_facts_is_replaced() {
+    let (input, output, facts) = removed_sum(GvnFacts {
+        value_phis: vec![(ValueId::from_u32(2), ValueId::from_u32(9))],
+        ..GvnFacts::default()
+    });
+    check_gvn_replaced(&input, &output, &facts);
+}
+
+#[test]
+#[should_panic(expected = "GVN removes v2")]
+fn a_removed_value_the_facts_do_not_list_is_not_replaced() {
+    let (input, output, facts) = removed_sum(GvnFacts::default());
+    check_gvn_replaced(&input, &output, &facts);
 }
