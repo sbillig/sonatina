@@ -1329,7 +1329,12 @@ fn run_pass(
                     Some(&object_memory),
                 )
             };
-            StepLog::step(&mut log, 0, StepKind::Licm, func, None);
+            let hoists = solver.take_hoists();
+            let hoisted = (!hoists.is_empty()).then(|| StepFacts {
+                hoists,
+                ..StepFacts::default()
+            });
+            StepLog::step(&mut log, 0, StepKind::Licm, func, hoisted);
             let cleaned = {
                 let _span = trace_span!("sonatina.optim.pipeline.licm.cleanup").entered();
                 CfgCleanup::new().run(func)

@@ -348,6 +348,9 @@ pub struct StepFacts {
     /// For a `KnownBitsSimplify` round with a rewrite that may rest on a
     /// range fact, and a `RangeBranchSimplify` step that decides a branch.
     pub ranges: Option<RangeFacts>,
+    /// For a `Licm` step: the loops it hoisted statements out of, in the
+    /// order it did.
+    pub hoists: Vec<LoopHoist>,
 }
 
 /// The solution of SCCP. A value without a constant may be anything.
@@ -374,6 +377,46 @@ pub struct FiniteLoop {
     pub step: ValueId,
     /// The block whose `br` tests `iv` or `step` against the bound.
     pub exit: BlockId,
+}
+
+/// The statements `Licm` moved out of a loop to its preheader, which a pass
+/// over an enclosing loop may move on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoopHoist {
+    /// The loop's header, a block of the function before the step.
+    pub header: BlockId,
+    /// The block the statements went to, which runs once each time the loop is
+    /// entered: a block of the function after the step.
+    pub preheader: BlockId,
+    /// The preheader is a block the step made, which takes the header's
+    /// incoming edges from outside the loop.
+    pub created: bool,
+    /// In the order moved, which keeps their order in the preheader. The
+    /// statements keep their ids and values.
+    pub hoisted: Vec<Hoisted>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hoisted {
+    pub inst: InstId,
+    /// The block of the loop it was in when moved: one of the function before
+    /// the step, or the preheader an inner loop's hoist made.
+    pub from: BlockId,
+    pub why: HoistReason,
+}
+
+/// Why a statement may run in the preheader, which runs where the statement
+/// did not when the loop's first iteration does not reach it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoistReason {
+    /// A read of an object that no write in the loop reaches.
+    ObjectRead,
+    /// It has no effect, cannot fault and is not a call, an `enum.extract` or
+    /// a `trunc_nuw`: it may run on a path that did not run it.
+    Speculable,
+    /// It has no effect, but may fault or depend on a guard, and the first
+    /// iteration of every entry to the loop reaches it.
+    FirstIteration,
 }
 
 /// The solution of GVN. A value without a class is in a class of its own.

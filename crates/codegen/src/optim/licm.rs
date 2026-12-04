@@ -20,7 +20,7 @@
 //! proved against.
 
 // TODO: Add control flow hoisting.
-use std::iter;
+use std::{iter, mem};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use sonatina_ir::{BlockId, ControlFlowGraph, Function, InstId, ValueId};
@@ -29,12 +29,14 @@ use crate::{
     cfg_edit::CfgEditor,
     domtree::DomTree,
     loop_analysis::{Loop, LoopTree},
+    object::lowering::{HoistReason, Hoisted, LoopHoist},
     transform::aggregate::ObjectMemoryAnalysis,
 };
 
 #[derive(Debug)]
 pub struct LicmSolver {
-    invariants: Vec<InstId>,
+    invariants: Vec<(InstId, HoistReason)>,
+    hoists: Vec<LoopHoist>,
 }
 
 #[derive(Clone, Copy)]
@@ -50,11 +52,18 @@ impl LicmSolver {
     pub fn new() -> Self {
         Self {
             invariants: Vec::default(),
+            hoists: Vec::default(),
         }
     }
 
     pub fn clear(&mut self) {
         self.invariants.clear();
+        self.hoists.clear();
+    }
+
+    /// The statements the last run moved, by loop.
+    pub(crate) fn take_hoists(&mut self) -> Vec<LoopHoist> {
+        mem::take(&mut self.hoists)
     }
 
     /// Run loop invariant code motion ont the function.
@@ -95,8 +104,14 @@ impl LicmSolver {
             );
 
             if !self.invariants.is_empty() {
-                if let Some(preheader) = self.create_preheader(func, cfg, lpt, lp) {
-                    self.hoist_invariants(func, preheader);
+                if let Some((preheader, created)) = self.create_preheader(func, cfg, lpt, lp) {
+                    let hoisted = self.hoist_invariants(func, preheader);
+                    self.hoists.push(LoopHoist {
+                        header: lpt.loop_header(lp),
+                        preheader,
+                        created,
+                        hoisted,
+                    });
                     changed = true;
                 }
                 self.invariants.clear();
@@ -155,8 +170,8 @@ impl LicmSolver {
                             .get_or_insert_with(dominators_of_ends)
                             .contains(&block)
                 };
-                if self.is_invariant(func, ctx, &loop_var, inst, guaranteed) {
-                    self.invariants.push(inst);
+                if let Some(why) = self.is_invariant(func, ctx, &loop_var, inst, guaranteed) {
+                    self.invariants.push((inst, why));
                 } else {
                     loop_var.extend(func.dfg.inst_results(inst).iter().copied());
                 }
@@ -176,11 +191,15 @@ impl LicmSolver {
         loop_var: &FxHashSet<ValueId>,
         inst_id: InstId,
         guaranteed: impl FnOnce() -> bool,
-    ) -> bool {
+    ) -> Option<HoistReason> {
         let mut invariant = true;
         let inst = func.dfg.inst(inst_id);
         inst.for_each_value(&mut |value| invariant &= !loop_var.contains(&value));
-        invariant && self.is_safe_to_hoist(func, ctx, inst_id, guaranteed)
+        if invariant {
+            self.is_safe_to_hoist(func, ctx, inst_id, guaranteed)
+        } else {
+            None
+        }
     }
 
     /// Returns `true` if the `inst` is safe to hoist, given whether the first
@@ -191,7 +210,7 @@ impl LicmSolver {
         ctx: LoopInvariantCtx<'_>,
         inst_id: InstId,
         guaranteed: impl FnOnce() -> bool,
-    ) -> bool {
+    ) -> Option<HoistReason> {
         if ctx.object_memory.is_some_and(|object_memory| {
             object_memory.read_is_loop_invariant(
                 func,
@@ -202,10 +221,15 @@ impl LicmSolver {
                 inst_id,
             )
         }) {
-            return true;
+            return Some(HoistReason::ObjectRead);
         }
 
-        func.dfg.can_speculate(inst_id) || func.dfg.has_value_semantics(inst_id) && guaranteed()
+        if func.dfg.can_speculate(inst_id) {
+            Some(HoistReason::Speculable)
+        } else {
+            (func.dfg.has_value_semantics(inst_id) && guaranteed())
+                .then_some(HoistReason::FirstIteration)
+        }
     }
 
     /// Returns preheader of the loop, if one can be used/created.
@@ -219,7 +243,7 @@ impl LicmSolver {
         cfg: &mut ControlFlowGraph,
         lpt: &mut LoopTree,
         lp: Loop,
-    ) -> Option<BlockId> {
+    ) -> Option<(BlockId, bool)> {
         let lp_header = lpt.loop_header(lp);
         let original_preheaders: Vec<BlockId> = cfg
             .preds_of(lp_header)
@@ -230,22 +254,26 @@ impl LicmSolver {
         let preheader = editor.create_or_reuse_loop_preheader(lp_header, &original_preheaders)?;
         *cfg = editor.into_cfg();
 
-        if !original_preheaders.contains(&preheader)
-            && let Some(parent_lp) = lpt.parent_loop(lp)
-        {
+        let created = !original_preheaders.contains(&preheader);
+        if created && let Some(parent_lp) = lpt.parent_loop(lp) {
             lpt.map_block(preheader, parent_lp);
         }
 
-        Some(preheader)
+        Some((preheader, created))
     }
 
     /// Hoist invariants to the preheader.
-    fn hoist_invariants(&self, func: &mut Function, preheader: BlockId) {
+    fn hoist_invariants(&self, func: &mut Function, preheader: BlockId) -> Vec<Hoisted> {
         let last_inst = func.layout.last_inst_of(preheader).unwrap();
-        for invariant in self.invariants.iter().copied() {
-            func.layout.remove_inst(invariant);
-            func.layout.insert_inst_before(invariant, last_inst);
-        }
+        self.invariants
+            .iter()
+            .map(|&(inst, why)| {
+                let from = func.layout.inst_block(inst);
+                func.layout.remove_inst(inst);
+                func.layout.insert_inst_before(inst, last_inst);
+                Hoisted { inst, from, why }
+            })
+            .collect()
     }
 }
 
@@ -271,7 +299,10 @@ mod tests {
         prelude::*,
     };
 
-    use crate::{domtree::DomTree, loop_analysis::LoopTree};
+    use crate::{
+        domtree::DomTree, loop_analysis::LoopTree, object::lowering::HoistReason,
+        transform::aggregate::ObjectMemoryAnalysis,
+    };
 
     use super::LicmSolver;
 
@@ -398,5 +429,223 @@ mod tests {
             // Regression: keccak must not be hoisted out of the loop.
             assert_eq!(func.layout.inst_block(keccak_inst), body);
         });
+    }
+
+    /// A loop's header, its preheader, whether the preheader is new, and what
+    /// moved to it as `(value name, block it was in, reason)`.
+    type LoopMoved = (u32, u32, bool, Vec<(String, u32, HoistReason)>);
+
+    /// Runs `LicmSolver` on `%f` of `source` and returns, by loop, what it moved.
+    fn hoists_of(source: &str, names: &[&str], with_object_memory: bool) -> Vec<LoopMoved> {
+        let parsed = sonatina_parser::parse_module(source).expect("module parses");
+        let func_ref = parsed.module.funcs()[0];
+        parsed.module.func_store.modify(func_ref, |func| {
+            let by_inst: Vec<_> = names
+                .iter()
+                .map(|name| {
+                    let value = parsed.debug.value(func_ref, name).unwrap();
+                    (func.dfg.value_inst(value).unwrap(), name.to_string())
+                })
+                .collect();
+            let mut object_memory = ObjectMemoryAnalysis::default();
+            object_memory.compute(func, None, None);
+            let mut cfg = ControlFlowGraph::default();
+            cfg.compute(func);
+            let mut lpt = LoopTree::default();
+            let mut solver = LicmSolver::new();
+            solver.run_with_object_memory(
+                func,
+                &mut cfg,
+                &mut lpt,
+                with_object_memory.then_some(&object_memory),
+            );
+            solver
+                .take_hoists()
+                .into_iter()
+                .map(|hoist| {
+                    let hoisted = hoist.hoisted.iter().map(|hoisted| {
+                        let name = &by_inst
+                            .iter()
+                            .find(|(inst, _)| *inst == hoisted.inst)
+                            .unwrap()
+                            .1;
+                        (name.clone(), hoisted.from.0, hoisted.why)
+                    });
+                    for hoisted in &hoist.hoisted {
+                        assert_eq!(func.layout.inst_block(hoisted.inst), hoist.preheader);
+                    }
+                    (
+                        hoist.header.0,
+                        hoist.preheader.0,
+                        hoist.created,
+                        hoisted.collect(),
+                    )
+                })
+                .collect()
+        })
+    }
+
+    #[test]
+    fn records_the_statements_moved_to_an_existing_preheader() {
+        let source = r#"
+target = "evm-ethereum-osaka"
+
+func public %f(v0.i256, v1.i256) -> i256 {
+    block0:
+        jump block1;
+
+    block1:
+        v2.i256 = phi (0.i256 block0) (v5 block1);
+        v3.i256 = add v0 v1;
+        v4.i256 = add v2 v3;
+        v5.i256 = add v4 1.i256;
+        v6.i1 = lt v5 10.i256;
+        br v6 block1 block2;
+
+    block2:
+        return v4;
+}
+"#;
+        assert_eq!(
+            hoists_of(source, &["v3"], false),
+            [(
+                1,
+                0,
+                false,
+                vec![("v3".to_string(), 1, HoistReason::Speculable)]
+            )]
+        );
+    }
+
+    #[test]
+    fn records_the_preheader_a_hoist_makes() {
+        let source = r#"
+target = "evm-ethereum-osaka"
+
+func public %f(v0.i256, v1.i256) -> i256 {
+    block0:
+        v7.i1 = lt v0 v1;
+        br v7 block1 block2;
+
+    block1:
+        jump block3;
+
+    block2:
+        jump block3;
+
+    block3:
+        v2.i256 = phi (0.i256 block1) (1.i256 block2) (v5 block3);
+        v3.i256 = add v0 v1;
+        v4.i256 = add v2 v3;
+        v5.i256 = add v4 1.i256;
+        v6.i1 = lt v5 10.i256;
+        br v6 block3 block4;
+
+    block4:
+        return v4;
+}
+"#;
+        let hoists = hoists_of(source, &["v3"], false);
+        assert_eq!(hoists.len(), 1);
+        let (header, preheader, created, moved) = &hoists[0];
+        assert_eq!((*header, *created), (3, true));
+        assert!(*preheader > 4);
+        assert_eq!(moved, &[("v3".to_string(), 3, HoistReason::Speculable)]);
+    }
+
+    /// A `trunc_nuw` is not speculated: it moves only from a block the first
+    /// iteration reaches, and not from one it may skip.
+    #[test]
+    fn records_a_statement_moved_only_for_the_first_iteration() {
+        let header = r#"
+target = "evm-ethereum-osaka"
+
+func public %f(v0.i256, v1.i1) -> i1 {
+    block0:
+        jump block1;
+
+    block1:
+        v2.i256 = phi (0.i256 block0) (v5 block1);
+        v3.i1 = trunc_nuw v0 i1;
+        v5.i256 = add v2 1.i256;
+        v6.i1 = lt v5 10.i256;
+        br v6 block1 block2;
+
+    block2:
+        return v3;
+}
+"#;
+        assert_eq!(
+            hoists_of(header, &["v3"], false),
+            [(
+                1,
+                0,
+                false,
+                vec![("v3".to_string(), 1, HoistReason::FirstIteration)]
+            )]
+        );
+
+        let skipped = r#"
+target = "evm-ethereum-osaka"
+
+func public %f(v0.i256, v1.i1) -> i1 {
+    block0:
+        jump block1;
+
+    block1:
+        v2.i256 = phi (0.i256 block0) (v5 block3);
+        br v1 block2 block3;
+
+    block2:
+        v3.i1 = trunc_nuw v0 i1;
+        jump block3;
+
+    block3:
+        v5.i256 = add v2 1.i256;
+        v6.i1 = lt v5 10.i256;
+        br v6 block1 block4;
+
+    block4:
+        return v1;
+}
+"#;
+        assert_eq!(hoists_of(skipped, &["v3"], false), []);
+    }
+
+    /// A read of an object that no write in the loop reaches moves with a
+    /// reason of its own, and what uses it after it.
+    #[test]
+    fn records_an_object_read_moved_out_of_a_loop() {
+        let source = r#"
+target = "evm-ethereum-london"
+
+func private %f(v0.i256, v1.i1) -> i256 {
+    block0:
+        v2.objref<i256> = obj.alloc i256;
+        obj.store v2 v0;
+        jump block1;
+
+    block1:
+        br v1 block2 block3;
+
+    block2:
+        v3.i256 = obj.load v2;
+        v4.i256 = add v3 1.i256;
+        jump block1;
+
+    block3:
+        return 0.i256;
+}
+"#;
+        let moved = vec![
+            ("v3".to_string(), 2, HoistReason::ObjectRead),
+            ("v4".to_string(), 2, HoistReason::Speculable),
+        ];
+        assert_eq!(
+            hoists_of(source, &["v3", "v4"], true),
+            [(1, 0, false, moved)]
+        );
+        // Without the analysis the read stays.
+        assert_eq!(hoists_of(source, &["v3", "v4"], false), []);
     }
 }

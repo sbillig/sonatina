@@ -11,6 +11,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    mem,
     ops::Range,
 };
 
@@ -23,7 +24,7 @@ use sonatina_codegen::{
     object::{
         ObjectArtifact,
         lowering::{
-            FuncSnap, GvnOperand, GvnTerm, MachinePass, MachinePassKind, MachineSteps,
+            FuncSnap, GvnOperand, GvnTerm, HoistReason, MachinePass, MachinePassKind, MachineSteps,
             SectionLowering, StepFacts, StepKind,
         },
     },
@@ -366,6 +367,14 @@ fn block_dests(text: &str) -> BTreeMap<u32, u32> {
         .collect()
 }
 
+/// The instructions of block `block` in the text of `snap`.
+fn block_insts(snap: &FuncSnap, block: u32) -> Option<&[InstId]> {
+    let at = block_lines(&snap.text)
+        .iter()
+        .position(|(id, _)| *id == block)?;
+    Some(&snap.insts[at])
+}
+
 /// The facts of a step name values, edges and instructions of its input,
 /// or for value phis of its output, and its known bits are no more than the
 /// analysis finds of the input, parsed in the section's machine IR
@@ -464,6 +473,38 @@ fn check_facts(input: &FuncSnap, output: &FuncSnap, facts: &StepFacts, machine: 
         );
         let insts: BTreeSet<_> = input.insts.iter().flatten().collect();
         assert!(ranges.guarded_subs.iter().all(|inst| insts.contains(inst)));
+    }
+    // The statements `Licm` moved are in the preheader after the step, and in
+    // the block listed, or the preheader an inner loop's hoist moved them to
+    // before it, in the step input.
+    let mut moved_to = BTreeMap::new();
+    for hoist in &facts.hoists {
+        let (header, preheader) = (hoist.header.0, hoist.preheader.0);
+        assert!(dests.contains_key(&header), "{name}: no block{header}");
+        assert_eq!(
+            hoist.created,
+            !dests.contains_key(&preheader),
+            "{name}: block{preheader}"
+        );
+        assert!(!hoist.hoisted.is_empty(), "{name}: an empty hoist");
+        let after = block_insts(output, preheader).expect("the preheader of the step output");
+        for hoisted in &hoist.hoisted {
+            assert!(
+                insts.contains(&hoisted.inst) && after.contains(&hoisted.inst),
+                "{name}: hoisted {:?} is not in block{preheader}",
+                hoisted.inst
+            );
+            match moved_to.insert(hoisted.inst, preheader) {
+                None => assert!(
+                    block_insts(input, hoisted.from.0)
+                        .is_some_and(|before| before.contains(&hoisted.inst)),
+                    "{name}: {:?} was not in block{}",
+                    hoisted.inst,
+                    hoisted.from.0
+                ),
+                Some(before) => assert_eq!(before, hoisted.from.0, "{name}: {:?}", hoisted.inst),
+            }
+        }
     }
     let gvn_edges = gvn.flat_map(|gvn| {
         let preds = gvn.preds.iter().map(|&(block, slot, ..)| (block, slot));
@@ -879,6 +920,14 @@ fn check_lowering(lowering: &SectionLowering) {
                 // A decided branch rests on the ranges of the function.
                 if step.kind == StepKind::RangeBranchSimplify {
                     assert!(facts.ranges.take().is_some(), "{at} {:?}", step.kind);
+                }
+                // A hoisted statement is listed with its loop.
+                if step.kind == StepKind::Licm {
+                    assert!(
+                        !mem::take(&mut facts.hoists).is_empty(),
+                        "{at} {:?}",
+                        step.kind
+                    );
                 }
                 assert!(
                     machine || facts == StepFacts::default(),
@@ -3011,5 +3060,47 @@ fn pre_machine_steps_record_the_ranges_of_a_range_branch() {
         );
         assert_eq!(ranges.guarded_subs, [], "{opt:?}");
         assert_eq!(facts.known_bits, [], "{opt:?}");
+    }
+}
+
+/// `%entry` reads five-element arrays by `gep`s with constant indices in the
+/// blocks of a loop, whose entry block is the preheader: `licm` moves the
+/// `gep`s there and lists them with the blocks they were in, and the
+/// `cfg_cleanup` after it lists no hoist.
+#[test]
+fn pre_machine_steps_record_the_statements_licm_hoists() {
+    let source = fixture("fe_commutative_branch_array5_loop_regression");
+    for opt in [OptLevel::O1, OptLevel::Os, OptLevel::O2] {
+        let lowering = recorded_lowering(&source, opt);
+        let hoists = &step_facts(&lowering, StepKind::Licm, "entry").hoists;
+        assert_eq!(hoists.len(), 1, "{opt:?}: {hoists:?}");
+        let hoist = &hoists[0];
+        assert_eq!(
+            (hoist.header.0, hoist.preheader.0, hoist.created),
+            (4, 0, false)
+        );
+        // The `gep`s of the two arms of the loop.
+        let from: BTreeSet<_> = hoist.hoisted.iter().map(|hoisted| hoisted.from.0).collect();
+        assert_eq!(from, BTreeSet::from([5, 7, 8]), "{opt:?}");
+        assert!(
+            hoist
+                .hoisted
+                .iter()
+                .all(|hoisted| hoisted.why == HoistReason::Speculable)
+        );
+        let (before, after) = pass_texts(&lowering, MachinePassKind::Licm, "entry");
+        let after_lines = block_lines(after);
+        let (_, preheader) = after_lines.iter().find(|(block, _)| *block == 0).unwrap();
+        let hoisted = hoist.hoisted.len();
+        assert!(hoisted > 0 && preheader.len() > hoisted);
+        assert_eq!(
+            after.matches(" = gep ").count(),
+            before.matches(" = gep ").count(),
+            "{opt:?}"
+        );
+        let cleanups = pass_of(&lowering, MachinePassKind::Licm).steps.iter();
+        for step in cleanups.filter(|step| step.kind == StepKind::CfgCleanup) {
+            assert!(step.funcs.iter().all(|func| func.facts.hoists.is_empty()));
+        }
     }
 }
