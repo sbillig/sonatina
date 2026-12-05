@@ -4,6 +4,8 @@
 //! [`Compile`] is the generic entry point. [`EvmCompile`] preserves the
 //! existing EVM-specific convenience API.
 
+use std::env;
+
 use sonatina_ir::{InstId, Module, isa::evm::Evm, module::FuncRef};
 use sonatina_triple::{Architecture, EvmVersion, OperatingSystem, TargetTriple, Vendor};
 
@@ -183,6 +185,11 @@ impl Backend for EvmCompiler {
     type Error = ObjectCompileError;
 
     fn pipeline(&self, options: &BackendOptions) -> Pipeline {
+        // Experiment: `SONATINA_EXP_NO_MODULE_OPT=1` runs no module optimizer at any level; the
+        // section pipeline, stackify and immediates still follow the level.
+        if env::var("SONATINA_EXP_NO_MODULE_OPT").is_ok_and(|v| v == "1") {
+            return Pipeline::none();
+        }
         match options.opt_level {
             OptLevel::O0 => Pipeline::none(),
             OptLevel::O1 | OptLevel::O2 => Pipeline::speed(),
