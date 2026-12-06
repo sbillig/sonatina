@@ -185,10 +185,15 @@ impl Backend for EvmCompiler {
     type Error = ObjectCompileError;
 
     fn pipeline(&self, options: &BackendOptions) -> Pipeline {
-        // Experiment: `SONATINA_EXP_NO_MODULE_OPT=1` runs no module optimizer at any level; the
+        // Experiment: `SONATINA_EXP_MODULE_RUNG` picks a rung of the module-optimizer ladder at
+        // every level but O0, without the steps and passes `SONATINA_EXP_MODULE_DROP` names; the
         // section pipeline, stackify and immediates still follow the level.
-        if env::var("SONATINA_EXP_NO_MODULE_OPT").is_ok_and(|v| v == "1") {
-            return Pipeline::none();
+        if options.opt_level != OptLevel::O0
+            && let Ok(rung) = env::var("SONATINA_EXP_MODULE_RUNG")
+        {
+            let drop = env::var("SONATINA_EXP_MODULE_DROP").unwrap_or_default();
+            let drop: Vec<&str> = drop.split(',').filter(|s| !s.is_empty()).collect();
+            return Pipeline::experimental(&rung, &drop, options.opt_level);
         }
         match options.opt_level {
             OptLevel::O0 => Pipeline::none(),

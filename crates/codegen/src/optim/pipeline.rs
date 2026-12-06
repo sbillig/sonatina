@@ -9,7 +9,10 @@
 //! [`Step`] represents one unit of work in the pipeline. [`Pipeline`] holds
 //! an ordered sequence of steps and executes them against a module.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    env,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use rustc_hash::FxHashSet;
 use sonatina_ir::{
@@ -690,6 +693,76 @@ impl Pipeline {
         Self::optimized(speed_inliner_config(), Loops::RotateAndUnrollSmall, true)
     }
 
+    /// Experiment only: the module schedule of a rung of the verification ladder at `level`
+    /// ([`Pipeline::speed`] at O1/O2, [`Pipeline::size`] at Os), without the steps and passes
+    /// `drop` names (by [`Step::as_str`] and [`Pass::as_str`]).
+    ///
+    /// - `none`: no step; `cfg`: one round of [`Pass::CfgCleanup`].
+    /// - `trivial` / `inline`: two rounds of `CfgCleanup`, `Inline`, `DeadFuncElim`, with the
+    ///   level's inliner, the full inliner off / on.
+    /// - `modules`: the level's schedule without its function-pass steps.
+    /// - `a`: the level's schedule with only the passes that have a section checker, and no
+    ///   `PromoteObjectArgs`; `full`: the level's schedule.
+    pub fn experimental(rung: &str, drop: &[&str], level: OptLevel) -> Self {
+        const GROUP_A: [Pass; 11] = [
+            Pass::CfgCleanup,
+            Pass::AggregateCombine,
+            Pass::BranchCanonicalize,
+            Pass::AggregateScalarize,
+            Pass::LoadStore,
+            Pass::RangeBranchSimplify,
+            Pass::Sccp,
+            Pass::ScalarCanonicalize,
+            Pass::Gvn,
+            Pass::Licm,
+            Pass::KnownBitsSimplify,
+        ];
+        let base = if level == OptLevel::Os {
+            Self::size()
+        } else {
+            Self::speed()
+        };
+        let mut p = Self::new();
+        p.inliner_config = base.inliner_config;
+        let cleanup = || Step::FuncPasses(vec![Pass::CfgCleanup]);
+        match rung {
+            "none" => {}
+            "cfg" => {
+                p.add_step(cleanup());
+            }
+            "trivial" | "inline" => {
+                p.inliner_config.enable_full_inliner = rung == "inline";
+                for _ in 0..2 {
+                    p.add_step(cleanup())
+                        .add_step(Step::Inline)
+                        .add_step(Step::DeadFuncElim);
+                }
+            }
+            "modules" | "a" | "full" => {
+                for step in base.steps {
+                    let step = match step {
+                        Step::FuncPasses(_) if rung == "modules" => continue,
+                        Step::FuncPasses(ps) => Step::FuncPasses(
+                            ps.into_iter()
+                                .filter(|q| {
+                                    (rung == "full" || GROUP_A.contains(q))
+                                        && !drop.contains(&q.as_str())
+                                })
+                                .collect(),
+                        ),
+                        Step::PromoteObjectArgs if rung == "a" => continue,
+                        s => s,
+                    };
+                    if !drop.contains(&step.as_str()) {
+                        p.add_step(step);
+                    }
+                }
+            }
+            _ => panic!("SONATINA_EXP_MODULE_RUNG: unknown rung {rung}"),
+        }
+        p
+    }
+
     /// Optimization pipeline for native code, which runs on a register
     /// machine rather than the EVM.
     ///
@@ -841,6 +914,9 @@ impl Pipeline {
                         let _span = trace_span!("sonatina.optim.pipeline.pass.inliner").entered();
                         inliner.run(module)
                     };
+                    if env::var_os("SONATINA_EXP_INLINE_STATS").is_some() {
+                        eprintln!("SONATINA_EXP_INLINE_STATS step {step_index}: {stats:?}");
+                    }
                     func_behavior_dirty = stats.changed;
                 }
                 Step::FuncPasses(passes) => {

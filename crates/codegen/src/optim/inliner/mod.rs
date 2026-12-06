@@ -229,7 +229,7 @@ impl Default for InlinerConfig {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct InlineStats {
     /// Whether any inline transformation mutated the module.
     pub changed: bool,
