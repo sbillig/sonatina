@@ -164,12 +164,15 @@ pub struct PassOptions {
     /// The range analysis bounds the return data size below `2**62` bytes,
     /// as it bounds the other byte lengths the EVM reports.
     pub return_data_size_bound: bool,
+    /// `load_store` forwards storage and transient storage reads.
+    pub storage_forwarding: bool,
 }
 
 impl Default for PassOptions {
     fn default() -> Self {
         Self {
             return_data_size_bound: true,
+            storage_forwarding: true,
         }
     }
 }
@@ -1167,7 +1170,8 @@ fn run_pass(
                 let _span = trace_span!("sonatina.optim.pipeline.load_store.compute_cfg").entered();
                 ctx.cfg.compute(func);
             }
-            let mut solver = LoadStoreSolver::recording(log.is_some());
+            let mut solver = LoadStoreSolver::recording(log.is_some())
+                .with_storage_forwarding(options.storage_forwarding);
             let changed = {
                 let _span = trace_span!("sonatina.optim.pipeline.load_store.solve").entered();
                 solver.run_with_effects(func, &mut ctx.cfg, object_effects)
@@ -1552,6 +1556,7 @@ func public %size() -> i256 {
                 None,
                 PassOptions {
                     return_data_size_bound,
+                    ..PassOptions::default()
                 },
             );
             let func = module.funcs()[0];
@@ -1559,6 +1564,46 @@ func public %size() -> i256 {
                 FuncWriter::new(func, function).dump_string()
             });
             assert_eq!(text.contains(" and "), !return_data_size_bound, "{text}");
+        }
+    }
+
+    /// Without [`PassOptions::storage_forwarding`], `load_store` keeps a
+    /// storage read that an earlier read of the slot answers.
+    #[test]
+    fn storage_forwarding_is_a_pass_option() {
+        for storage_forwarding in [true, false] {
+            let module = parse_module(
+                r#"
+target = "evm-ethereum-osaka"
+
+func public %twice() -> i256 {
+    block0:
+        v0.i256 = evm_sload 7.i256;
+        v1.i256 = evm_sload 7.i256;
+        v2.i256 = add v0 v1;
+        return v2;
+}
+"#,
+            )
+            .unwrap()
+            .module;
+            run_function_pass_round(
+                &module,
+                &[Pass::LoadStore],
+                &mut true,
+                None,
+                None,
+                PassOptions {
+                    storage_forwarding,
+                    ..PassOptions::default()
+                },
+            );
+            let func = module.funcs()[0];
+            let text = module.func_store.view(func, |function| {
+                FuncWriter::new(func, function).dump_string()
+            });
+            let reads = if storage_forwarding { 1 } else { 2 };
+            assert_eq!(text.matches("evm_sload").count(), reads, "{text}");
         }
     }
 
