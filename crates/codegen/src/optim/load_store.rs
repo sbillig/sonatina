@@ -1248,6 +1248,11 @@ fn forwardable_read_key(
         .and_then(|access| analysis.trackable_exact_loc(func, access))
 }
 
+/// Whether `inst` may be removed when it is dead or writes the value already
+/// there. Not a storage write (`evm_sstore`, `evm_tstore`): in a static call it
+/// halts the execution exceptionally, whatever it writes. Without it the
+/// execution can end another way, on a path that reverts, in a callee that
+/// reverts, or by stopping.
 fn store_is_removable(func: &Function, inst: InstId) -> bool {
     let inst_data = func.dfg.inst(inst);
     let is = func.inst_set();
@@ -1255,8 +1260,6 @@ fn store_is_removable(func: &Function, inst: InstId) -> bool {
     <&Mstore as InstDowncast>::downcast(is, inst_data).is_some()
         || <&EvmMstore8 as InstDowncast>::downcast(is, inst_data).is_some()
         || <&Memzero as InstDowncast>::downcast(is, inst_data).is_some()
-        || <&EvmSstore as InstDowncast>::downcast(is, inst_data).is_some()
-        || <&EvmTstore as InstDowncast>::downcast(is, inst_data).is_some()
 }
 
 /// Removes a store found redundant or dead, when rewriting. The fixed point
@@ -1748,5 +1751,115 @@ block0:
             assert!(solver.run_with_effects(func, &mut cfg, None));
             assert!(solver.take_facts().is_none());
         });
+    }
+
+    /// `%f` writes slot 0 and branches: one arm overwrites the slot and stops, the
+    /// other ends with `exit`.
+    fn write_then_branch(write: &str, exit: &str) -> String {
+        solve(&format!(
+            r#"
+func public %f(v0.i256, v1.i1) {{
+block0:
+    {write} 0.i256 v0;
+    br v1 block1 block2;
+
+block1:
+    {write} 0.i256 1.i256;
+    evm_stop;
+
+block2:
+    {exit};
+}}
+"#
+        ))
+    }
+
+    #[test]
+    fn keeps_a_storage_write_before_a_committing_path() {
+        let dumped = write_then_branch("evm_sstore", "evm_stop");
+        assert_eq!(dumped.matches("evm_sstore").count(), 2, "{dumped}");
+    }
+
+    #[test]
+    fn keeps_a_storage_write_before_a_revert_path() {
+        let dumped = write_then_branch("evm_sstore", "evm_revert 0.i256 0.i256");
+        assert_eq!(dumped.matches("evm_sstore").count(), 2, "{dumped}");
+    }
+
+    #[test]
+    fn keeps_a_transient_write_before_a_revert_path() {
+        let dumped = write_then_branch("evm_tstore", "evm_revert 0.i256 0.i256");
+        assert_eq!(dumped.matches("evm_tstore").count(), 2, "{dumped}");
+    }
+
+    #[test]
+    fn keeps_a_storage_write_before_an_invalid_path() {
+        let dumped = write_then_branch("evm_sstore", "evm_invalid");
+        assert_eq!(dumped.matches("evm_sstore").count(), 2, "{dumped}");
+    }
+
+    #[test]
+    fn keeps_a_storage_write_before_a_call_that_may_revert() {
+        let module = crate::test_support::parse_test_module(
+            r#"
+target = "evm-ethereum-osaka"
+
+func private %g(v0.i1) {
+block0:
+    br v0 block1 block2;
+
+block1:
+    evm_revert 0.i256 0.i256;
+
+block2:
+    return;
+}
+
+func public %f(v0.i256, v1.i1) {
+block0:
+    evm_sstore 0.i256 v0;
+    call %g v1;
+    evm_sstore 0.i256 1.i256;
+    evm_stop;
+}
+"#,
+        );
+        crate::analysis::func_behavior::analyze_module(&module);
+        let func_ref = crate::test_support::lookup_func(&module, "f");
+        module.func_store.modify(func_ref, |func| {
+            let mut cfg = ControlFlowGraph::new();
+            cfg.compute(func);
+            LoadStoreSolver::new().run(func, &mut cfg);
+        });
+        let dumped = crate::test_support::dump_func(&module, func_ref);
+        assert_eq!(dumped.matches("evm_sstore").count(), 2, "{dumped}");
+    }
+
+    #[test]
+    fn keeps_a_write_of_the_value_just_loaded() {
+        for (load, store) in [("evm_sload", "evm_sstore"), ("evm_tload", "evm_tstore")] {
+            let dumped = solve(&format!(
+                "func public %f() {{\nblock0:\n    v0.i256 = {load} 0.i256;\n    {store} 0.i256 v0;\n    evm_stop;\n}}"
+            ));
+            assert!(dumped.contains(store), "{dumped}");
+        }
+    }
+
+    #[test]
+    fn keeps_a_storage_write_overwritten_in_its_block() {
+        for store in ["evm_sstore", "evm_tstore"] {
+            let dumped = solve(&format!(
+                "func public %f(v0.i256) {{\nblock0:\n    {store} 0.i256 v0;\n    {store} 0.i256 1.i256;\n    evm_stop;\n}}"
+            ));
+            assert_eq!(dumped.matches(store).count(), 2, "{dumped}");
+        }
+    }
+
+    #[test]
+    fn removes_a_memory_write_before_a_revert_path() {
+        let dumped = solve(
+            "func public %f(v0.*i256, v1.i256, v2.i1) {\nblock0:\n    mstore v0 v1 i256;\n    br v2 block1 block2;\n\nblock1:\n    mstore v0 1.i256 i256;\n    evm_stop;\n\nblock2:\n    evm_revert 0.i256 0.i256;\n}",
+        );
+        assert_eq!(dumped.matches("mstore").count(), 1, "{dumped}");
     }
 }
