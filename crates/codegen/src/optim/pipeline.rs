@@ -827,6 +827,12 @@ impl Pipeline {
         &self.steps
     }
 
+    /// Whether [`Step::DeadArgElim`] keeps the parameters of functions that
+    /// recursive cycles tail-call.
+    pub fn keep_tail_callee_args(&self) -> bool {
+        self.keep_tail_callee_args
+    }
+
     /// Keeps the steps `keep_step` accepts and, in their function-pass
     /// rounds, the passes `keep_pass` accepts.
     pub fn retain(&mut self, keep_step: impl Fn(&Step) -> bool, keep_pass: impl Fn(Pass) -> bool) {
