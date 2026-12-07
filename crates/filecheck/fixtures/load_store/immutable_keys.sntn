@@ -47,12 +47,11 @@ func public %distinct_calldata_slots_may_alias() -> i256 {
         return v4;
 }
 
-#! An overwritten store to a calldata-derived slot stays: in a static call the
-#! first store halts the execution, where a revert or a callee's revert would not.
-# sameln: func public %keeps_overwritten_sstore_at_calldata_slot() {
-# check:       evm_sstore v1 1.i256;
-# nextln:      evm_sstore v1 2.i256;
-func public %keeps_overwritten_sstore_at_calldata_slot() {
+#! An overwritten store to a calldata-derived slot is dead.
+# sameln: func public %removes_overwritten_sstore_at_calldata_slot() {
+# not:         evm_sstore v1 1.i256;
+# check:       evm_sstore v1 2.i256;
+func public %removes_overwritten_sstore_at_calldata_slot() {
     block0:
         v0.i256 = evm_calldata_load 4.i256;
         v1.i256 = add 7.i256 v0;
