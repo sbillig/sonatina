@@ -26,7 +26,7 @@ use crate::{
     compile::OptLevel,
     domtree::DomTree,
     loop_analysis::LoopTree,
-    object::lowering::{StepFacts, StepKind},
+    object::lowering::{MachinePassKind, StepFacts, StepKind},
     transform::aggregate::{
         ObjectArgPromotion,
         object_arg_invariance::{FunctionArgInvariance, compute_arg_invariance},
@@ -812,6 +812,16 @@ impl Pipeline {
     /// rounds mark summaries dirty again, while no-op inline rounds keep the
     /// already-analyzed summaries live for later passes.
     pub fn run(&self, module: &mut Module) {
+        self.run_steps(module, None);
+    }
+
+    /// `run`, which records each step, and each pass of a step of function
+    /// passes, in `recorder` as a pass of `ModuleSteps`.
+    pub(crate) fn run_recorded(&self, module: &mut Module, recorder: &mut StepRecorder) {
+        self.run_steps(module, Some(recorder));
+    }
+
+    fn run_steps(&self, module: &mut Module, mut recorder: Option<&mut StepRecorder>) {
         let _run_span = info_span!(
             "sonatina.optim.pipeline.run",
             steps_len = self.steps.len(),
@@ -839,7 +849,7 @@ impl Pipeline {
                     let _span = debug_span!("sonatina.optim.pipeline.inline").entered();
                     let stats = {
                         let _span = trace_span!("sonatina.optim.pipeline.pass.inliner").entered();
-                        inliner.run(module)
+                        inliner.run_with_steps(module, recorder.as_deref_mut())
                     };
                     func_behavior_dirty = stats.changed;
                 }
@@ -849,7 +859,15 @@ impl Pipeline {
                         pass_count = passes.len()
                     )
                     .entered();
-                    run_function_pass_round(module, passes, &mut func_behavior_dirty, None, None);
+                    // A record lists the functions in the order of the module.
+                    let funcs = recorder.is_some().then(|| module.funcs());
+                    run_function_pass_round(
+                        module,
+                        passes,
+                        &mut func_behavior_dirty,
+                        funcs.as_deref(),
+                        recorder.as_deref_mut(),
+                    );
                 }
                 Step::DeadArgElim => {
                     let _span = debug_span!("sonatina.optim.pipeline.dead_arg_elim").entered();
@@ -858,19 +876,38 @@ impl Pipeline {
                     } else {
                         Vec::new()
                     };
-                    run_dead_arg_elim(module, &roots, DeadArgElimConfig::default());
+                    StepRecorder::run_module_pass(
+                        recorder.as_deref_mut(),
+                        module,
+                        (MachinePassKind::DeadArgElim, StepKind::DeadArgElim),
+                        || run_dead_arg_elim(module, &roots, DeadArgElimConfig::default()),
+                    );
                     func_behavior_dirty = true;
                 }
                 Step::PromoteObjectArgs => {
                     let _span =
                         debug_span!("sonatina.optim.pipeline.promote_object_args").entered();
-                    ObjectArgPromotion::default().run(module);
+                    StepRecorder::run_module_pass(
+                        recorder.as_deref_mut(),
+                        module,
+                        (
+                            MachinePassKind::PromoteObjectArgs,
+                            StepKind::PromoteObjectArgs,
+                        ),
+                        || ObjectArgPromotion::default().run(module),
+                    );
                     func_behavior_dirty = true;
                 }
                 Step::DeadFuncElim => {
                     let _span = debug_span!("sonatina.optim.pipeline.dead_func_elim").entered();
                     let roots = collect_object_roots(module);
+                    if let Some(recorder) = recorder.as_deref_mut() {
+                        recorder.begin_module_pass(module, MachinePassKind::DeadFuncElim);
+                    }
                     run_dead_func_elim(module, &roots, DeadFuncElimConfig::default());
+                    if let Some(recorder) = recorder.as_deref_mut() {
+                        recorder.end_module_pass(module, None, None);
+                    }
                     func_behavior_dirty = true;
                 }
             }
@@ -1447,6 +1484,12 @@ fn run_pass(
         Pass::MergeIndexChecks => Some(StepKind::MergeIndexChecks),
         Pass::RangeBranchSimplify => Some(StepKind::RangeBranchSimplify),
         Pass::LoopStrengthReduce => Some(StepKind::LoopStrengthReduce),
+        Pass::ObjectLoadStore => Some(StepKind::ObjectLoadStore),
+        Pass::JumpThread => Some(StepKind::JumpThread),
+        Pass::LoopRotate => Some(StepKind::LoopRotate),
+        Pass::LoopUnrollSmall => Some(StepKind::LoopUnrollSmall),
+        Pass::CodeSink => Some(StepKind::CodeSink),
+        Pass::BitScan => Some(StepKind::BitScan),
         _ => None,
     };
     if let Some(step) = step {
@@ -1460,19 +1503,21 @@ mod tests {
     use super::*;
     use smallvec::smallvec;
     use sonatina_ir::{
-        Type,
+        BlockId, Type, ValueId,
         builder::test_util::*,
         inst::{
             arith::{Add, Mul},
             control_flow::{Call, Return},
             data::ObjLoad,
         },
-        ir_writer::FuncWriter,
+        ir_writer::{FuncWriter, ModuleWriter},
         module::{FuncHints, InlineHint},
         prelude::*,
     };
     use sonatina_parser::parse_module;
     use sonatina_verifier::{VerificationLevel, VerifierConfig, verify_module};
+
+    use crate::object::lowering::{GvnOperand, InlineShape};
 
     /// Build a module with a single function: `fn test(i32) -> i32 { arg0 + 1 }`.
     fn build_test_module() -> sonatina_ir::module::Module {
@@ -3718,5 +3763,162 @@ block2:
                 "unselected function should not be mutated by the subset pass round:\n{dumped}"
             );
         });
+    }
+
+    /// `%entry` calls a function that returns its argument, one of a single
+    /// statement and one of three blocks the inliner must inline.
+    const CALLS: &str = r#"
+target = "evm-ethereum-osaka"
+
+func private %id(v0.i256) -> i256 {
+    block0:
+        return v0;
+}
+
+func private %inc(v0.i256) -> i256 {
+    block0:
+        v1.i256 = add v0 1.i256;
+        return v1;
+}
+
+func inline(always) private %pick(v0.i256) -> i256 {
+    block0:
+        v1.i1 = lt v0 10.i256;
+        br v1 block1 block2;
+
+    block1:
+        return 1.i256;
+
+    block2:
+        v2.i256 = add v0 2.i256;
+        return v2;
+}
+
+func public %entry(v0.i256) -> i256 {
+    block0:
+        v1.i256 = call %id v0;
+        v2.i256 = call %inc v1;
+        v3.i256 = call %pick v2;
+        return v3;
+}
+
+object @O {
+    section runtime {
+        entry %entry;
+    }
+}
+"#;
+
+    /// A recorded run lists a pass for each step of the schedule and for each
+    /// pass of a step of function passes, which lead from the module before
+    /// it to the module after, and that is the module a run that does not
+    /// record leaves.
+    #[test]
+    fn recorded_runs_list_each_pass_and_replay() {
+        for pipeline in [Pipeline::speed(), Pipeline::size()] {
+            let mut module = parse_module(CALLS).unwrap().module;
+            let before = ModuleWriter::new(&module).dump_string();
+            let mut recorder = StepRecorder::for_module(&module);
+            pipeline.run_recorded(&mut module, &mut recorder);
+            let steps = recorder.finish_module();
+            let expected: Vec<MachinePassKind> = pipeline
+                .steps
+                .iter()
+                .flat_map(|step| match step {
+                    Step::Inline => vec![MachinePassKind::Inline],
+                    Step::FuncPasses(passes) => passes.iter().map(|&pass| pass.into()).collect(),
+                    Step::DeadArgElim => vec![MachinePassKind::DeadArgElim],
+                    Step::PromoteObjectArgs => vec![MachinePassKind::PromoteObjectArgs],
+                    Step::DeadFuncElim => vec![MachinePassKind::DeadFuncElim],
+                })
+                .collect();
+            let kinds: Vec<_> = steps.passes.iter().map(|pass| pass.kind).collect();
+            assert_eq!(kinds, expected);
+            assert!(steps.passes.iter().all(|pass| pass.func_behavior.is_none()));
+            assert_eq!(steps.passes[1].removed, ["id", "inc", "pick"]);
+            let after = ModuleWriter::new(&module).dump_string();
+            assert_eq!(steps.replay(&before), Ok(after.clone()));
+
+            let mut unrecorded = parse_module(CALLS).unwrap().module;
+            pipeline.run(&mut unrecorded);
+            assert_eq!(ModuleWriter::new(&unrecorded).dump_string(), after);
+        }
+    }
+
+    /// The first inline round takes a step for each call it inlines, of the
+    /// caller, with what it copied of the callee and what the call's results
+    /// became.
+    #[test]
+    fn recorded_inline_steps_list_their_call() {
+        let mut module = parse_module(CALLS).unwrap().module;
+        let mut recorder = StepRecorder::for_module(&module);
+        Pipeline::speed().run_recorded(&mut module, &mut recorder);
+        let steps = recorder.finish_module();
+        let sites: Vec<_> = steps.passes[0]
+            .steps
+            .iter()
+            .map(|step| {
+                let [func] = &step.funcs[..] else {
+                    panic!("an inline step changes one function: {step:?}");
+                };
+                assert_eq!(func.out.func, "entry");
+                (step.kind, func.facts.inline.clone().unwrap())
+            })
+            .collect();
+        let [
+            (StepKind::InlineTrivial, id),
+            (StepKind::InlineTrivial, inc),
+            (StepKind::InlineFull, pick),
+        ] = &sites[..]
+        else {
+            panic!("{sites:?}");
+        };
+
+        assert_eq!(
+            (id.callee.as_str(), id.shape, id.block, id.index),
+            ("id", InlineShape::Remove, BlockId(0), 0)
+        );
+        assert_eq!(id.results, [GvnOperand::Value(ValueId(0))]);
+        assert!(id.values.is_empty() && id.blocks.is_empty() && id.cont.is_none());
+
+        // The call to `%inc` is first in its block once the call to `%id` is
+        // gone.
+        assert_eq!(
+            (inc.callee.as_str(), inc.shape, inc.block, inc.index),
+            ("inc", InlineShape::Splice, BlockId(0), 0)
+        );
+        let [(ValueId(1), added)] = inc.values[..] else {
+            panic!("{inc:?}");
+        };
+        assert_eq!(inc.results, [GvnOperand::Value(added)]);
+
+        // The added statement goes before the call to `%pick`.
+        assert_eq!(
+            (pick.callee.as_str(), pick.shape, pick.block, pick.index),
+            ("pick", InlineShape::Full, BlockId(0), 1)
+        );
+        let copied: Vec<_> = pick.blocks.iter().map(|&(block, _)| block).collect();
+        assert_eq!(copied, [BlockId(0), BlockId(1), BlockId(2)]);
+        let copied: Vec<_> = pick.values.iter().map(|&(value, _)| value).collect();
+        assert_eq!(copied, [ValueId(1), ValueId(2)]);
+        let cont = pick.cont.expect("`%pick` returns");
+        // Two returns meet in a phi of the continuation.
+        let [GvnOperand::Value(phi)] = pick.results[..] else {
+            panic!("{pick:?}");
+        };
+        let text = &steps.passes[0].steps[2].funcs[0].out.text;
+        let cont_text = text
+            .split(&format!("    block{}:\n", cont.0))
+            .nth(1)
+            .unwrap();
+        assert!(
+            cont_text.starts_with(&format!("        v{}.i256 = phi", phi.0)),
+            "{text}"
+        );
+        assert!(
+            sites
+                .iter()
+                .all(|(_, site)| site.iteration == 0 && !site.stale_callee)
+        );
     }
 }

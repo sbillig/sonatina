@@ -16,7 +16,7 @@ use crate::{
     isa::evm::LateCleanupProfile,
     object::lowering::{
         FuncSnap, FuncStep, FuncSummary, MachinePass, MachinePassKind, MachineStep, MachineSteps,
-        StepFacts, StepKind,
+        ModuleSteps, StepFacts, StepKind,
     },
 };
 
@@ -124,8 +124,8 @@ fn reads_behavior(kind: MachinePassKind) -> bool {
     )
 }
 
-/// Records the passes over a section's functions (`MachineSteps`) as they
-/// run.
+/// Records the passes over a section's functions (`MachineSteps`), or over a
+/// module (`ModuleSteps`), as they run.
 pub(crate) struct StepRecorder {
     lowered: Vec<FuncSnap>,
     /// The declarations `lowered` is read with, if the record has them, and the
@@ -139,6 +139,10 @@ pub(crate) struct StepRecorder {
     running: Option<Vec<(MachinePassKind, Option<Vec<FuncSummary>>)>>,
     /// The pass of a module recorded by its result.
     running_module: Option<MachinePassKind>,
+    /// The steps the running module pass took one function at a time.
+    module_pass_steps: Vec<MachineStep>,
+    /// The passes list the function behavior they read.
+    behavior: bool,
 }
 
 impl StepRecorder {
@@ -160,6 +164,8 @@ impl StepRecorder {
             passes: Vec::new(),
             running: None,
             running_module: None,
+            module_pass_steps: Vec::new(),
+            behavior: true,
         }
     }
 
@@ -171,6 +177,23 @@ impl StepRecorder {
             start_decls: Some(decls.clone()),
             decls: Some(decls),
             ..Self::new(module, funcs)
+        }
+    }
+
+    /// Starts the record of the module optimizer on `module` as it is, which
+    /// follows all its functions and its declarations, and lists no function
+    /// behavior.
+    pub(crate) fn for_module(module: &Module) -> Self {
+        Self {
+            lowered: Vec::new(),
+            behavior: false,
+            ..Self::new_with_decls(module, &module.funcs())
+        }
+    }
+
+    pub(crate) fn finish_module(self) -> ModuleSteps {
+        ModuleSteps {
+            passes: self.passes,
         }
     }
 
@@ -239,7 +262,8 @@ impl StepRecorder {
                 .map(|&kind| {
                     (
                         kind,
-                        reads_behavior(kind).then(|| func_behavior::export(module)),
+                        (self.behavior && reads_behavior(kind))
+                            .then(|| func_behavior::export(module)),
                     )
                 })
                 .collect(),
@@ -318,11 +342,38 @@ impl StepRecorder {
         self.running_module = Some(kind);
     }
 
-    /// Ends the pass `begin_module_pass` started: its one step, of kind `step`
-    /// if it has one, lists the functions it changed, in the section's order;
-    /// the pass lists the functions it added, as they are now, and the names
-    /// of those it dropped. `order` is the functions of `module` in the order
-    /// the next passes keep them in.
+    /// Records, in the module pass running, a step of `kind` that changed
+    /// `func` of `module` alone, relying on `facts`.
+    pub(crate) fn module_pass_step(
+        &mut self,
+        module: &Module,
+        func: FuncRef,
+        kind: StepKind,
+        facts: StepFacts,
+    ) {
+        let pass = self.running_module.expect("a module pass is running");
+        let snap = self
+            .current
+            .iter_mut()
+            .find(|snap| snap.func_ref == func)
+            .expect("the record follows the function");
+        let out = module
+            .func_store
+            .view(func, |function| FuncSnap::capture(func, function));
+        assert!(out != *snap, "{pass:?}: a {kind:?} step changed nothing");
+        snap.clone_from(&out);
+        self.module_pass_steps.push(MachineStep {
+            kind,
+            funcs: vec![FuncStep { out, facts }],
+        });
+    }
+
+    /// Ends the pass `begin_module_pass` started: its steps are those
+    /// `module_pass_step` recorded, and then a step of kind `step`, if it has
+    /// one, that lists the other functions it changed, in the section's
+    /// order; the pass lists the functions it added, as they are now, and the
+    /// names of those it dropped. `order` is the functions of `module` in the
+    /// order the next passes keep them in.
     pub(crate) fn end_module_pass(
         &mut self,
         module: &Module,
@@ -383,20 +434,22 @@ impl StepRecorder {
             "{kind:?}: a pass without a step changed a function"
         );
         let decls = self.changed_decls(module);
-        self.passes.push(MachinePass {
-            kind,
-            func_behavior: reads_behavior(kind).then(|| func_behavior::export(module)),
-            decls,
-            added,
-            removed,
-            steps: step
-                .filter(|_| !changed.is_empty())
+        let mut steps = mem::take(&mut self.module_pass_steps);
+        steps.extend(
+            step.filter(|_| !changed.is_empty())
                 .map(|kind| MachineStep {
                     kind,
                     funcs: changed,
-                })
-                .into_iter()
-                .collect(),
+                }),
+        );
+        self.passes.push(MachinePass {
+            kind,
+            func_behavior: (self.behavior && reads_behavior(kind))
+                .then(|| func_behavior::export(module)),
+            decls,
+            added,
+            removed,
+            steps,
         });
     }
 
@@ -482,6 +535,12 @@ impl From<Pass> for MachinePassKind {
             Pass::MergeIndexChecks => Self::MergeIndexChecks,
             Pass::RangeBranchSimplify => Self::RangeBranchSimplify,
             Pass::LoopStrengthReduce => Self::LoopStrengthReduce,
+            Pass::ObjectLoadStore => Self::ObjectLoadStore,
+            Pass::JumpThread => Self::JumpThread,
+            Pass::LoopRotate => Self::LoopRotate,
+            Pass::LoopUnrollSmall => Self::LoopUnrollSmall,
+            Pass::CodeSink => Self::CodeSink,
+            Pass::BitScan => Self::BitScan,
             _ => unreachable!("{pass:?} reports no steps"),
         }
     }
@@ -489,12 +548,13 @@ impl From<Pass> for MachinePassKind {
 
 #[cfg(test)]
 mod tests {
+    use sonatina_ir::ir_writer::ModuleWriter;
     use sonatina_parser::parse_module;
 
     use super::StepRecorder;
     use crate::{
         isa::evm::LateCleanupProfile,
-        object::lowering::{MachinePassKind, StepKind},
+        object::lowering::{MachinePass, MachinePassKind, ModuleSteps, StepKind},
         optim::pipeline::{Pass, run_function_pass_round},
         transform::aggregate::cleanup_dead_aggregate_alloca_trees,
     };
@@ -539,8 +599,9 @@ func public %f(v0.i256) -> i256 {
     }
 
     /// The passes of the rounds of the cleanups of the EVM pipeline that took no
-    /// steps in the machine stage record a step of the kind of the pass on the
-    /// module of the fixture the pass is tested with, where it changes something.
+    /// steps in the machine stage, and those of the module optimizer's rounds
+    /// only, record a step of the kind of the pass on the module of the
+    /// fixture the pass is tested with, where it changes something.
     #[test]
     fn the_passes_of_the_cleanups_record_a_step_of_their_kind() {
         macro_rules! fixture {
@@ -588,6 +649,46 @@ func public %f(v0.i256) -> i256 {
                 Pass::LoopStrengthReduce,
                 &[StepKind::LoopStrengthReduce],
                 fixture!("loop_strength_reduce/forward_gep.sntn"),
+            ),
+            (
+                Pass::JumpThread,
+                &[StepKind::JumpThread],
+                fixture!("jump_thread/basic.sntn"),
+            ),
+            (
+                Pass::LoopRotate,
+                &[StepKind::LoopRotate],
+                fixture!("loop_rotate/basic.sntn"),
+            ),
+            (
+                Pass::LoopUnrollSmall,
+                &[StepKind::LoopUnrollSmall],
+                fixture!("loop_unroll_small/basic.sntn"),
+            ),
+            (
+                Pass::CodeSink,
+                &[StepKind::CodeSink],
+                fixture!("code_sink/basic.sntn"),
+            ),
+            (
+                Pass::BitScan,
+                &[StepKind::BitScan],
+                include_str!("../../test_files/evm/msb_search.sntn"),
+            ),
+            (
+                Pass::ObjectLoadStore,
+                &[StepKind::ObjectLoadStore],
+                r#"
+target = "evm-ethereum-osaka"
+
+func public %f(v0.i256) -> i256 {
+    block0:
+        v1.objref<i256> = obj.alloc i256;
+        obj.store v1 v0;
+        v2.i256 = obj.load v1;
+        return v2;
+}
+"#,
             ),
         ] {
             let parsed = parse_module(source).unwrap();
@@ -706,6 +807,32 @@ func private %g() {
         let funcs = parsed.module.funcs();
         let recorder = StepRecorder::new(&parsed.module, &funcs[..1]);
         recorder.assert_unchanged(&parsed.module, "test");
+    }
+
+    /// The record of no pass leads from the text of a module to itself, and one
+    /// that drops a function the module does not have does not replay.
+    #[test]
+    fn module_steps_replay_on_the_text_of_the_module() {
+        let parsed = parse_module(TWO_FUNCS).unwrap();
+        let text = ModuleWriter::new(&parsed.module).dump_string();
+        assert_eq!(
+            ModuleSteps { passes: Vec::new() }.replay(&text),
+            Ok(text.clone())
+        );
+        let drops = ModuleSteps {
+            passes: vec![MachinePass {
+                kind: MachinePassKind::DeadFuncElim,
+                func_behavior: None,
+                decls: None,
+                added: Vec::new(),
+                removed: vec!["h".to_string()],
+                steps: Vec::new(),
+            }],
+        };
+        assert_eq!(
+            drops.replay(&text),
+            Err("DeadFuncElim: no function %h to drop".to_string())
+        );
     }
 
     /// A record that follows the functions of its module takes them all.

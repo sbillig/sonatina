@@ -119,7 +119,16 @@ const fn pass(kind: MachinePassKind, when: When) -> PrePass {
         MachinePassKind::Adce
         | MachinePassKind::LowerSwitches
         | MachinePassKind::BranchConditions
-        | MachinePassKind::CoalesceCopies => panic!("not a pass of `pre_machine_steps`"),
+        | MachinePassKind::CoalesceCopies
+        | MachinePassKind::Inline
+        | MachinePassKind::DeadFuncElim
+        | MachinePassKind::PromoteObjectArgs
+        | MachinePassKind::ObjectLoadStore
+        | MachinePassKind::JumpThread
+        | MachinePassKind::LoopRotate
+        | MachinePassKind::LoopUnrollSmall
+        | MachinePassKind::CodeSink
+        | MachinePassKind::BitScan => panic!("not a pass of `pre_machine_steps`"),
     };
     PrePass { kind, steps, when }
 }

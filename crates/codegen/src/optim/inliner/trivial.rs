@@ -11,10 +11,11 @@ use sonatina_ir::{
 
 use crate::{
     cfg_edit::CfgEditor,
+    object::lowering::InlineShape,
     optim::{call_purity::is_nonmutating_returning_call, inst_size},
 };
 
-use super::{CallChanges, InlineStats, InlinerConfig};
+use super::{CallChanges, InlineStats, InlinerConfig, SiteCopy};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ValueTemplate {
@@ -427,12 +428,14 @@ fn materialize_body_templates(
         .collect()
 }
 
+/// Applies `plan` to the call: the calls it removed and added, and what it
+/// copied of the callee, if it changed the caller.
 pub(super) fn apply_plan(
     caller: &mut Function,
     call_inst_id: InstId,
     plan: InlinePlan,
     stats: &mut InlineStats,
-) -> Option<CallChanges> {
+) -> Option<(CallChanges, SiteCopy)> {
     if !caller.layout.is_inst_inserted(call_inst_id) {
         return None;
     }
@@ -478,22 +481,24 @@ pub(super) fn apply_plan(
         }
     }
 
-    let changed = match plan {
+    let copy = match plan {
         InlinePlan::RemoveCall { returned } => {
             if call_results.len() != returned.len() {
                 return None;
             }
 
+            let mut copy = SiteCopy::new(InlineShape::Remove);
             for (&call_res, tpl) in call_results.iter().zip(returned.iter()) {
                 let alias = materialize(tpl, caller, &call_args)?;
                 debug_assert_alias_type_match(caller, call_res, alias);
                 caller.dfg.change_to_alias(call_res, alias);
+                copy.results.push(alias);
             }
 
             caller.layout.remove_inst(call_inst_id);
             caller.erase_inst(call_inst_id);
             stats.calls_removed += 1;
-            true
+            Some(copy)
         }
         InlinePlan::RewriteCall {
             new_callee,
@@ -514,7 +519,9 @@ pub(super) fn apply_plan(
             let new_call = control_flow::Call::new(has_call, new_callee, args);
             caller.dfg.replace_inst(call_inst_id, Box::new(new_call));
             stats.calls_rewritten += 1;
-            true
+            let mut copy = SiteCopy::new(InlineShape::Rewrite);
+            copy.results = call_results;
+            Some(copy)
         }
         InlinePlan::SpliceSingleBlock(splice_plan) => apply_splice_single_block(
             caller,
@@ -535,7 +542,7 @@ pub(super) fn apply_plan(
             )
         }
     };
-    changed.then_some(call_changes)
+    copy.map(|copy| (call_changes, copy))
 }
 
 fn apply_splice_single_block(
@@ -545,25 +552,24 @@ fn apply_splice_single_block(
     call_results: &[ValueId],
     splice_plan: SplicePlan,
     stats: &mut InlineStats,
-) -> bool {
+) -> Option<SiteCopy> {
     if call_results.len() != splice_plan.ret_values.len() {
-        return false;
+        return None;
     }
 
-    let Some(mut value_map) = build_splice_value_map(
+    let mut value_map = build_splice_value_map(
         &splice_plan.callee_args,
         &splice_plan.const_values,
         caller,
         call_args,
-    ) else {
-        return false;
-    };
+    )?;
 
     if !validate_splice_value_flow(&splice_plan.body, &splice_plan.ret_values, None, &value_map) {
-        return false;
+        return None;
     }
 
-    apply_splice_body(
+    let mut copy = SiteCopy::new(InlineShape::Splice);
+    copy.values = apply_splice_body(
         splice_plan.body,
         &mut value_map,
         |attribution, new_inst, result_tys| {
@@ -594,12 +600,13 @@ fn apply_splice_single_block(
             .expect("validated splice return value must be mapped");
         debug_assert_alias_type_match(caller, call_res, new_ret);
         caller.dfg.change_to_alias(call_res, new_ret);
+        copy.results.push(new_ret);
     }
 
     caller.layout.remove_inst(call_inst_id);
     caller.erase_inst(call_inst_id);
     stats.calls_spliced += 1;
-    true
+    Some(copy)
 }
 
 fn apply_splice_single_block_terminator(
@@ -609,30 +616,26 @@ fn apply_splice_single_block_terminator(
     call_results: &[ValueId],
     splice_plan: TerminatorSplicePlan,
     stats: &mut InlineStats,
-) -> bool {
+) -> Option<SiteCopy> {
     if !call_results.is_empty() {
-        return false;
+        return None;
     }
 
     let call_block = caller.layout.inst_block(call_inst_id);
-    let Some(caller_term_inst) = caller.layout.last_inst_of(call_block) else {
-        return false;
-    };
+    let caller_term_inst = caller.layout.last_inst_of(call_block)?;
 
     // Can't fix up successor phis. Only inline a terminating callee
     // into a caller block that already has no successors.
     if caller.dfg.is_branch(caller_term_inst) {
-        return false;
+        return None;
     }
 
-    let Some(mut value_map) = build_splice_value_map(
+    let mut value_map = build_splice_value_map(
         &splice_plan.callee_args,
         &splice_plan.const_values,
         caller,
         call_args,
-    ) else {
-        return false;
-    };
+    )?;
 
     if !validate_splice_value_flow(
         &splice_plan.body,
@@ -640,12 +643,13 @@ fn apply_splice_single_block_terminator(
         Some(splice_plan.terminator.as_ref()),
         &value_map,
     ) {
-        return false;
+        return None;
     }
 
     let mut editor = CfgEditor::new(caller);
     let call_block = editor.truncate_block_from_inst(call_inst_id);
-    apply_splice_body(
+    let mut copy = SiteCopy::new(InlineShape::SpliceTerm);
+    copy.values = apply_splice_body(
         splice_plan.body,
         &mut value_map,
         |attribution, new_inst, result_tys| {
@@ -667,7 +671,7 @@ fn apply_splice_single_block_terminator(
     editor.recompute_cfg();
 
     stats.calls_spliced += 1;
-    true
+    Some(copy)
 }
 
 fn build_splice_value_map(
@@ -690,11 +694,14 @@ fn build_splice_value_map(
     Some(value_map)
 }
 
+/// Inserts the statements of `body` with `insert`: each result of the body
+/// with the result of its copy, in order.
 fn apply_splice_body(
     body: Vec<TemplateInst>,
     value_map: &mut FxHashMap<ValueId, ValueId>,
     mut insert: impl FnMut(&InstAttribution, Box<dyn Inst>, &[Type]) -> SmallVec<[ValueId; 2]>,
-) {
+) -> Vec<(ValueId, ValueId)> {
+    let mut copied = Vec::new();
     for template_inst in body {
         let mut new_inst = template_inst.inst;
         rewrite_inst_values_checked(new_inst.as_mut(), value_map);
@@ -712,8 +719,10 @@ fn apply_splice_body(
 
         for ((old_res, _), new_res) in template_inst.old_results.into_iter().zip(inserted_results) {
             value_map.insert(old_res, new_res);
+            copied.push((old_res, new_res));
         }
     }
+    copied
 }
 
 fn validate_splice_value_flow(

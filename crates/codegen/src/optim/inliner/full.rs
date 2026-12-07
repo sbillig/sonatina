@@ -5,9 +5,9 @@ use sonatina_ir::{
     module::FuncRef, visitor::Visitor,
 };
 
-use crate::{cfg_edit::CfgEditor, optim::inst_size};
+use crate::{cfg_edit::CfgEditor, object::lowering::InlineShape, optim::inst_size};
 
-use super::{CallChanges, cost::SummaryKey, rewrite::OperandRewriter};
+use super::{CallChanges, SiteCopy, cost::SummaryKey, rewrite::OperandRewriter};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum FullInlineFail {
@@ -27,6 +27,7 @@ pub(super) struct FullInlineResult {
     pub cont_block: BlockId,
     pub cont_reachable: bool,
     pub call_changes: CallChanges,
+    pub copy: SiteCopy,
 }
 
 #[derive(Debug, Clone)]
@@ -125,6 +126,7 @@ pub(super) fn try_inline_callsite_full(
     let (callsite_block, cont_block) = editor.split_block_at(call_inst);
 
     let mut block_map: FxHashMap<BlockId, BlockId> = FxHashMap::default();
+    let mut copy = SiteCopy::new(InlineShape::Full);
     let mut insert_after = callsite_block;
     for block in callee.layout.iter_block() {
         if !reachable.contains(&block) {
@@ -138,6 +140,7 @@ pub(super) fn try_inline_callsite_full(
             .insert_block_after(new_block, insert_after);
         insert_after = new_block;
         block_map.insert(block, new_block);
+        copy.blocks.push((block, new_block));
     }
 
     let entry_new = *block_map
@@ -208,6 +211,7 @@ pub(super) fn try_inline_callsite_full(
             );
             for (&old_result, &new_result) in old_results.iter().zip(new_results.iter()) {
                 value_map.insert(old_result, new_result);
+                copy.values.push((old_result, new_result));
             }
 
             if is_phi {
@@ -291,11 +295,13 @@ pub(super) fn try_inline_callsite_full(
     if !returns.is_empty() {
         let func = editor.func_mut();
 
+        copy.cont = Some(cont_block);
         for (result_idx, &call_result) in call_results.iter().enumerate() {
             match returns.as_slice() {
                 [return_site] => {
                     func.dfg
                         .change_to_alias(call_result, return_site.values[result_idx]);
+                    copy.results.push(return_site.values[result_idx]);
                 }
                 _ => {
                     let call_result_ty = func.dfg.value_ty(call_result);
@@ -319,6 +325,7 @@ pub(super) fn try_inline_callsite_full(
                     });
                     func.dfg.attach_result(phi_inst, phi_value);
                     func.dfg.change_to_alias(call_result, phi_value);
+                    copy.results.push(phi_value);
                     inserted_insts += 1;
                     growth += 1;
                 }
@@ -371,6 +378,7 @@ pub(super) fn try_inline_callsite_full(
         cont_block,
         cont_reachable,
         call_changes,
+        copy,
     })
 }
 

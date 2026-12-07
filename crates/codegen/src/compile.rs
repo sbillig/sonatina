@@ -4,14 +4,17 @@
 //! [`Compile`] is the generic entry point. [`EvmCompile`] preserves the
 //! existing EVM-specific convenience API.
 
-use sonatina_ir::{InstId, Module, isa::evm::Evm, module::FuncRef};
+use sonatina_ir::{InstId, Module, ir_writer::ModuleWriter, isa::evm::Evm, module::FuncRef};
 use sonatina_triple::{Architecture, EvmVersion, OperatingSystem, TargetTriple, Vendor};
 
 use crate::{
     backend::{Backend, BackendOptions},
     isa::evm::{EvmBackend, ImmediateMaterializationMode, LateCleanupProfile},
-    object::{CompileOptions, ObjectArtifact, ObjectCompileError, compile_all_objects},
-    optim::Pipeline,
+    object::{
+        CompileOptions, ObjectArtifact, ObjectCompileError, compile_all_objects,
+        lowering::{MachinePassKind, ModuleSteps, StepKind},
+    },
+    optim::{Pipeline, steps::StepRecorder},
     stackalloc::StackifySearchProfile,
     transform::aggregate::fold_fresh_aggregates,
 };
@@ -47,6 +50,7 @@ pub struct Compile<B> {
     options: BackendOptions,
     backend: B,
     optimized: bool,
+    module_steps: Option<ModuleSteps>,
 }
 
 impl<B> Compile<B> {
@@ -56,6 +60,7 @@ impl<B> Compile<B> {
             options: BackendOptions::default(),
             backend,
             optimized: false,
+            module_steps: None,
         }
     }
 
@@ -75,15 +80,52 @@ impl<B> Compile<B> {
     pub fn backend(&self) -> &B {
         &self.backend
     }
+
+    /// How `optimize` changed the module, if the backend records it
+    /// ([`Backend::records_module_steps`]) and it ran.
+    pub fn module_steps(&self) -> Option<&ModuleSteps> {
+        self.module_steps.as_ref()
+    }
 }
 
 impl<B: Backend> Compile<B> {
     /// Run the backend's optimization pipeline (idempotent) and return a
-    /// reference to the optimized module for inspection or IR dumping.
+    /// reference to the optimized module for inspection or IR dumping. A
+    /// backend that records the steps checks that they lead from the text of
+    /// the module before to the text of the module after.
     pub fn optimize(&mut self) -> &Module {
         if !self.optimized {
-            fold_fresh_aggregates(&self.module);
-            self.backend.pipeline(&self.options).run(&mut self.module);
+            let pipeline = self.backend.pipeline(&self.options);
+            if self.backend.records_module_steps() {
+                let before = ModuleWriter::new(&self.module).dump_string();
+                let mut recorder = StepRecorder::for_module(&self.module);
+                StepRecorder::run_module_pass(
+                    Some(&mut recorder),
+                    &self.module,
+                    (MachinePassKind::FoldFresh, StepKind::FoldFresh),
+                    || fold_fresh_aggregates(&self.module),
+                );
+                pipeline.run_recorded(&mut self.module, &mut recorder);
+                let steps = recorder.finish_module();
+                let replayed = steps
+                    .replay(&before)
+                    .unwrap_or_else(|error| panic!("the module steps do not replay: {error}"));
+                let after = ModuleWriter::new(&self.module).dump_string();
+                assert!(
+                    replayed == after,
+                    "the module steps lead to another module, from line {}",
+                    replayed
+                        .lines()
+                        .zip(after.lines())
+                        .take_while(|(replayed, after)| replayed == after)
+                        .count()
+                        + 1
+                );
+                self.module_steps = Some(steps);
+            } else {
+                fold_fresh_aggregates(&self.module);
+                pipeline.run(&mut self.module);
+            }
             self.optimized = true;
         }
         &self.module
@@ -190,6 +232,10 @@ impl Backend for EvmCompiler {
         }
     }
 
+    fn records_module_steps(&self) -> bool {
+        self.emit_lowering
+    }
+
     fn compile_module(
         &self,
         module: &Module,
@@ -248,6 +294,11 @@ impl EvmCompile {
 
     pub fn optimize(&mut self) -> &Module {
         self.inner.optimize()
+    }
+
+    /// How `optimize` changed the module, if it ran with the lowering record.
+    pub fn module_steps(&self) -> Option<&ModuleSteps> {
+        self.inner.module_steps()
     }
 
     pub fn stamp_post_opt_provenance(
@@ -333,7 +384,7 @@ mod tests {
     use crate::{
         backend::{Backend, BackendOptions},
         compile::{Compile, OptLevel},
-        object::SymbolId,
+        object::{SymbolId, lowering::MachinePassKind},
         optim::Pipeline,
     };
 
@@ -472,6 +523,55 @@ object @Contract {
                 .any(|symbol| matches!(symbol, SymbolId::Embed(_))),
             "symbol table must contain the required runtime embed symbol"
         );
+    }
+
+    /// With the lowering record, `optimize` records `fold_fresh` and then a
+    /// pass for each step of the level's schedule and for each pass of its
+    /// steps of function passes; without it, nothing.
+    #[test]
+    fn the_lowering_record_records_the_module_optimizer() {
+        let source = r#"
+target = "evm-ethereum-osaka"
+
+func private %double(v0.i256) -> i256 {
+    block0:
+        v1.i256 = add v0 v0;
+        return v1;
+}
+
+func public %runtime() {
+    block0:
+        v0.i256 = evm_calldata_load 0.i256;
+        v1.i256 = call %double v0;
+        mstore 0.i256 v1 i256;
+        evm_return 0.i256 32.i256;
+}
+
+object @Contract {
+  section runtime {
+    entry %runtime;
+  }
+}
+"#;
+        let optimize = |opt_level, record| {
+            let mut compile = EvmCompile::new(parse_module(source).unwrap().module)
+                .with_opt_level(opt_level)
+                .with_lowering_record(record);
+            compile.optimize();
+            compile.module_steps().map(|steps| {
+                steps
+                    .passes
+                    .iter()
+                    .map(|pass| pass.kind)
+                    .collect::<Vec<_>>()
+            })
+        };
+        for (opt_level, passes) in [(OptLevel::O0, 1), (OptLevel::O1, 90), (OptLevel::Os, 87)] {
+            let kinds = optimize(opt_level, true).expect("the steps are recorded");
+            assert_eq!(kinds.len(), passes, "{opt_level:?}");
+            assert_eq!(kinds[0], MachinePassKind::FoldFresh);
+        }
+        assert_eq!(optimize(OptLevel::O1, false), None);
     }
 
     #[test]

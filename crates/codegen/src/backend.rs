@@ -18,6 +18,12 @@ pub trait Backend {
     /// target.
     fn pipeline(&self, options: &BackendOptions) -> Pipeline;
 
+    /// Whether [`Compile::optimize`](crate::Compile::optimize) records the
+    /// steps of the pipeline ([`ModuleSteps`](crate::object::lowering::ModuleSteps)).
+    fn records_module_steps(&self) -> bool {
+        false
+    }
+
     /// Compile a module after the pipeline from [`Backend::pipeline`] has run.
     ///
     /// Backend-specific legalization belongs here. `options` is the same

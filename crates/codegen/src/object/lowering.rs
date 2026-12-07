@@ -35,6 +35,11 @@
 //! reserves; the record is of the run whose code is emitted.
 //! `FuncLowering::lowered_blocks` maps each source block to the block of
 //! the lowered machine IR lowering made for it.
+//!
+//! The same switch records the module optimizer, which runs before any
+//! section is lowered: `ModuleSteps`, which `EvmCompile::module_steps` gives,
+//! leads from the module the compiler was given to the module the backend
+//! compiles, step by step.
 
 use sonatina_ir::{BlockId, Function, I256, Immediate, InstId, U256, ValueId, module::FuncRef};
 
@@ -147,20 +152,120 @@ pub struct MachineSteps {
     pub passes: Vec<MachinePass>,
 }
 
+/// How the module optimizer changed the module: a pass for each step of the
+/// pipeline (`Pipeline::run_recorded`) in the order they ran, the passes of
+/// a step of function passes one by one, after `FoldFresh`, which
+/// `Compile::optimize` runs before the pipeline. A pass lists the functions
+/// it changed in the order of the module, which keeps the functions in the
+/// order of their ids; one that changed nothing has no step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleSteps {
+    pub passes: Vec<MachinePass>,
+}
+
+impl ModuleSteps {
+    /// The text of the module the passes lead to from `before`, the text of
+    /// the module before them as `ModuleWriter` writes it: each pass's
+    /// declarations in place of those before, the functions of its steps in
+    /// place of theirs, by name, the functions it dropped gone and those it
+    /// added after the rest. An error names a function a pass does not find.
+    pub fn replay(&self, before: &str) -> Result<String, String> {
+        let name = |line: &str| {
+            line.split_once('%')
+                .and_then(|(_, rest)| rest.split_once('('))
+                .map(|(name, _)| name.to_string())
+                .ok_or_else(|| format!("no function name in `{}`", line.trim_end()))
+        };
+        // The declarations end where the declarations of functions, or the
+        // functions, begin.
+        let start = ["\ndeclare ", "\nfunc "]
+            .iter()
+            .find_map(|head| before.find(head))
+            .ok_or("the module has no function")?;
+        let (decls, rest) = before.split_at(start + 1);
+        let mut decls = decls.to_string();
+        let mut lines = rest.split_inclusive('\n').peekable();
+        let mut externs = Vec::new();
+        while let Some(line) = lines.next_if(|line| line.starts_with("declare ")) {
+            externs.push((name(line)?, line));
+        }
+        if !externs.is_empty() {
+            lines.next_if_eq(&"\n");
+        }
+        let mut funcs = Vec::new();
+        while let Some(head) = lines.next_if(|line| line.starts_with("func ")) {
+            let mut text = head.to_string();
+            loop {
+                let line = lines
+                    .next()
+                    .ok_or_else(|| format!("%{} does not end", name(head).unwrap_or_default()))?;
+                text.push_str(line);
+                if line == "}\n" {
+                    break;
+                }
+            }
+            lines.next_if_eq(&"\n");
+            funcs.push((name(head)?, text));
+        }
+        let rest: String = lines.collect();
+
+        for pass in &self.passes {
+            let kind = pass.kind;
+            if let Some(new) = &pass.decls {
+                decls.clone_from(new);
+            }
+            for step in pass.steps.iter().flat_map(|step| &step.funcs) {
+                let (_, text) = funcs
+                    .iter_mut()
+                    .find(|(name, _)| *name == step.out.func)
+                    .ok_or_else(|| format!("{kind:?}: no function %{} to change", step.out.func))?;
+                text.clone_from(&step.out.text);
+            }
+            for removed in &pass.removed {
+                if let Some(at) = funcs.iter().position(|(name, _)| name == removed) {
+                    funcs.remove(at);
+                } else if let Some(at) = externs.iter().position(|(name, _)| name == removed) {
+                    externs.remove(at);
+                } else {
+                    return Err(format!("{kind:?}: no function %{removed} to drop"));
+                }
+            }
+            funcs.extend(
+                pass.added
+                    .iter()
+                    .map(|snap| (snap.func.clone(), snap.text.clone())),
+            );
+        }
+
+        let mut after = decls;
+        after.extend(externs.iter().map(|(_, line)| *line));
+        if !externs.is_empty() && !funcs.is_empty() {
+            after.push('\n');
+        }
+        for (_, text) in &funcs {
+            after.push_str(text);
+            after.push('\n');
+        }
+        after.push_str(&rest);
+        Ok(after)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MachinePass {
     pub kind: MachinePassKind,
     /// What the pass read of the behavior of each function of the module,
     /// as analyzed of the module before it, or before an earlier pass whose
     /// changes did not lead the round to analyze it again. `None` for a pass
-    /// that reads none.
+    /// that reads none, and in `ModuleSteps`.
     pub func_behavior: Option<Vec<FuncSummary>>,
     /// The declarations of the module after the pass, if it changed them.
-    /// Only in `pre_machine_steps`, where a pass that runs on one function
-    /// after another puts the change of all in its first pass.
+    /// Only in `pre_machine_steps` and `ModuleSteps`, where a pass that runs
+    /// on one function after another puts the change of all in its first
+    /// pass.
     pub decls: Option<String>,
     /// The functions the pass added, as they were when it ended, and the names
-    /// of those it dropped. Only in `pre_machine_steps`.
+    /// of those it dropped. Only in `pre_machine_steps` and `ModuleSteps`.
     pub added: Vec<FuncSnap>,
     pub removed: Vec<String>,
     /// The steps of the pass in order. A function a step did not change is
@@ -189,9 +294,13 @@ pub struct FuncSummary {
 
 /// The pass of a `MachinePass`. `CfgCleanup` to `CoalesceCopies` are the passes
 /// of `machine_steps`, and `CfgCleanup` to `Gvn` are passes of
-/// `pre_machine_steps` too, in the rounds of its cleanups; the rest are of
-/// `pre_machine_steps` only, but `EdgeSplit`, which is in both. A prune drops
-/// the functions unreachable from the section's roots and has no step.
+/// `pre_machine_steps` too, in the rounds of its cleanups; `ConstrefSpecialize`
+/// to `EdgeSplit` are of `pre_machine_steps` only, but `EdgeSplit`, which is in
+/// both. A prune drops the functions unreachable from the section's roots and
+/// has no step. `ModuleSteps` has `FoldFresh`, the passes of the rounds of the
+/// cleanups, `DeadArgElim`, and the passes from `Inline` on, which are of it
+/// only; `DeadFuncElim` drops the functions unreachable from the roots of the
+/// module's objects and has no step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MachinePassKind {
     CfgCleanup,
@@ -241,6 +350,15 @@ pub enum MachinePassKind {
     PromoteMallocs,
     UnitErasure,
     EdgeSplit,
+    Inline,
+    DeadFuncElim,
+    PromoteObjectArgs,
+    ObjectLoadStore,
+    JumpThread,
+    LoopRotate,
+    LoopUnrollSmall,
+    CodeSink,
+    BitScan,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -262,7 +380,10 @@ pub struct MachineStep {
 /// of the cleanup that some function took, and `Licm`, which runs `Licm` and
 /// `CfgCleanup`. `MemAdce` is the dead code one round of an `AdceSolver` run
 /// removed, a step for each round of the run, with the loops it removed, and
-/// `MemCfgCleanup` the `CfgCleanup` that ends the run.
+/// `MemCfgCleanup` the `CfgCleanup` that ends the run. In `ModuleSteps` a pass
+/// of the rounds takes the steps it takes elsewhere, `Inline` an
+/// `InlineTrivial` or `InlineFull` step for each call it inlined, of the
+/// caller alone, and the others one step of their own kind each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepKind {
     CfgCleanup,
@@ -313,6 +434,15 @@ pub enum StepKind {
     PromoteMallocs,
     UnitErasure,
     EdgeSplit,
+    InlineTrivial,
+    InlineFull,
+    PromoteObjectArgs,
+    ObjectLoadStore,
+    JumpThread,
+    LoopRotate,
+    LoopUnrollSmall,
+    CodeSink,
+    BitScan,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -356,6 +486,63 @@ pub struct StepFacts {
     pub strength: Vec<StrengthFamily>,
     /// For a `LoadStore` step that changed the function.
     pub load_store: Option<LoadStoreFacts>,
+    /// For an `InlineTrivial` or `InlineFull` step: the call it inlined.
+    pub inline: Option<InlineSite>,
+}
+
+/// A call the inliner replaced by its callee, in the caller, the one
+/// function of its step. Blocks and values are the caller's after the step,
+/// but `block` and `index`, which are of the caller before it, and the
+/// callee's of `blocks` and `values`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineSite {
+    /// The callee, by name.
+    pub callee: String,
+    /// The block of the call, and its position in the block, phis included.
+    pub block: BlockId,
+    pub index: u32,
+    pub shape: InlineShape,
+    /// For `Full`: each block of the callee its entry reaches, with its copy.
+    pub blocks: Vec<(BlockId, BlockId)>,
+    /// Each result of a statement of the callee the step copied, with the
+    /// result of its copy, in the order copied.
+    pub values: Vec<(ValueId, ValueId)>,
+    /// For `Full`: the block that holds what followed the call in its block,
+    /// where each copied `return` jumps; `None` if the callee never returns,
+    /// when the step removed that block and the blocks only it reached.
+    pub cont: Option<BlockId>,
+    /// What each result of the call stands for after the step: what the one
+    /// return gave, a phi in `cont` of what several gave, the argument or
+    /// constant a removed call returned, or for `Rewrite` the result itself.
+    /// Empty if the callee never returns.
+    pub results: Vec<GvnOperand>,
+    /// The iteration of the inliner's run that inlined the call, from 0.
+    pub iteration: u32,
+    /// The callee copied is not the callee's current body but the copy of a
+    /// recursive callee the iteration took when it began, which the
+    /// iteration changed since.
+    pub stale_callee: bool,
+}
+
+/// How the inliner replaced a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InlineShape {
+    /// The call is removed: its results are an argument or a constant the
+    /// callee's one block returns (`InlineTrivial`).
+    Remove,
+    /// The call calls what the callee's one block calls and returns instead
+    /// (`InlineTrivial`).
+    Rewrite,
+    /// The statements of the callee's one block go before the call, which is
+    /// removed (`InlineTrivial`).
+    Splice,
+    /// The callee's one block, which ends without returning, replaces the
+    /// call and the rest of its block (`InlineTrivial`).
+    SpliceTerm,
+    /// The callee's blocks are copied in, the call's block jumping to the
+    /// copy of its entry in place of the call and what followed it
+    /// (`InlineFull`).
+    Full,
 }
 
 /// The solution of SCCP. A value without a constant may be anything.
