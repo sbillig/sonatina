@@ -55,6 +55,7 @@ pub(crate) fn run_machine_opt_pipeline(
             &mut func_behavior_dirty,
             Some(funcs),
             recorder.as_deref_mut(),
+            profile.passes,
         );
     }
     let use_tree = match switch_strategy {

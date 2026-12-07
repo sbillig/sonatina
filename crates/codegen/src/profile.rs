@@ -4,7 +4,7 @@
 use crate::{
     compile::OptLevel,
     isa::evm::{ImmediateMaterializationMode, LateCleanupProfile},
-    optim::{Pass, Pipeline, Step},
+    optim::{Pass, PassOptions, Pipeline, Step},
     stackalloc::StackifySearchProfile,
 };
 
@@ -21,6 +21,9 @@ pub struct Profile {
     pub level: OptLevel,
     /// The module optimizer's schedule.
     pub module: Pipeline,
+    /// What the function passes may assume and forward, in the module
+    /// schedule and in the EVM backend's rounds.
+    pub passes: PassOptions,
     /// What the late cleanup tunes for: the machine round's switch and
     /// branch lowering, block layout and merging, and section outlining.
     pub late_cleanup: LateCleanupProfile,
@@ -61,10 +64,13 @@ impl Profile {
     /// The verified profile at `level`: the level's profile without the
     /// module passes that have no checker and that no accepted contract
     /// needs, `bit_scan`, `code_sink`, `loop_unroll_small`,
-    /// `merge_index_checks` and `promote_object_args`.
+    /// `merge_index_checks` and `promote_object_args`, and without the range
+    /// analysis's bound on the return data size, which the proofs do not
+    /// assume.
     pub fn verified(level: OptLevel) -> Self {
         let mut profile = level.profile();
         profile.name = "verified";
+        profile.passes.return_data_size_bound = false;
         profile.module.retain(
             |step| !matches!(step, Step::PromoteObjectArgs),
             |pass| {
@@ -122,6 +128,7 @@ impl OptLevel {
             name,
             level: self,
             module,
+            passes: PassOptions::default(),
             late_cleanup,
             stackify_search,
             immediates,
@@ -145,7 +152,7 @@ impl OptLevel {
 mod tests {
     use crate::{
         compile::OptLevel,
-        optim::{Pass, Step},
+        optim::{Pass, PassOptions, Step},
     };
 
     use super::Profile;
@@ -203,6 +210,9 @@ mod tests {
                     Profile {
                         name: "verified",
                         module: verified.module.clone(),
+                        passes: PassOptions {
+                            return_data_size_bound: false,
+                        },
                         ..level.profile()
                     }
                 ),

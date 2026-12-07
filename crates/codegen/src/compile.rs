@@ -83,7 +83,9 @@ impl<B: Backend> Compile<B> {
     pub fn optimize(&mut self) -> &Module {
         if !self.optimized {
             fold_fresh_aggregates(&self.module);
-            self.backend.pipeline(&self.options).run(&mut self.module);
+            self.backend
+                .pipeline(&self.options)
+                .run_with(&mut self.module, self.options.profile.passes);
             self.optimized = true;
         }
         &self.module

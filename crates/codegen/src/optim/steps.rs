@@ -495,7 +495,7 @@ mod tests {
     use crate::{
         isa::evm::LateCleanupProfile,
         object::lowering::{MachinePassKind, StepKind},
-        optim::pipeline::{Pass, run_function_pass_round},
+        optim::pipeline::{Pass, PassOptions, run_function_pass_round},
         transform::aggregate::cleanup_dead_aggregate_alloca_trees,
     };
 
@@ -532,6 +532,7 @@ func public %f(v0.i256) -> i256 {
             &mut true,
             Some(&funcs),
             Some(&mut recorder),
+            PassOptions::default(),
         );
         let steps = recorder.finish(LateCleanupProfile::Speed);
         let kinds: Vec<_> = steps.passes[0].steps.iter().map(|step| step.kind).collect();
@@ -599,6 +600,7 @@ func public %f(v0.i256) -> i256 {
                 &mut true,
                 Some(&funcs),
                 Some(&mut recorder),
+                PassOptions::default(),
             );
             let steps = recorder.finish(LateCleanupProfile::Speed);
             let recorded = &steps.passes[0];

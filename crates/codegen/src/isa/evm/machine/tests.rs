@@ -986,7 +986,7 @@ fn machine_range_of_decided_word_compare_is_one() {
         domtree.compute(&cfg);
         let mut loops = LoopTree::new();
         loops.compute(&cfg, &domtree);
-        let mut analysis = RangeAnalysis::default();
+        let mut analysis = RangeAnalysis::new(true);
         analysis.compute(function, &cfg, &domtree, &loops);
 
         let entry = function.layout.entry_block().unwrap();

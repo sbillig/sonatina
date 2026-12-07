@@ -339,6 +339,7 @@ impl EvmPipelineContext<'_> {
             &mut self.func_behavior_dirty,
             Some(self.funcs.as_slice()),
             self.recorder.as_mut(),
+            self.backend.profile.passes,
         );
     }
 

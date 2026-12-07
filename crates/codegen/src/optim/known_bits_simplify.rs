@@ -37,6 +37,7 @@ pub struct KnownBitsSimplify {
     /// `plans` can give a value uses that read more of it, as
     /// `shl 8 (shr 8 x)` -> `x` does, so these wait for a round without one.
     demand_plans: Vec<RewritePlan>,
+    return_data_size_bound: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -93,7 +94,15 @@ impl KnownBitsSimplify {
         Self {
             plans: Vec::new(),
             demand_plans: Vec::new(),
+            return_data_size_bound: true,
         }
+    }
+
+    /// Whether the range analysis bounds the return data size; see
+    /// [`PassOptions::return_data_size_bound`].
+    pub fn with_return_data_size_bound(mut self, bound: bool) -> Self {
+        self.return_data_size_bound = bound;
+        self
     }
 
     pub fn run(&mut self, func: &mut Function) -> bool {
@@ -134,7 +143,7 @@ impl KnownBitsSimplify {
             let mut lpt = LoopTree::new();
             lpt.compute(&cfg, &dom);
 
-            let mut analysis = RangeAnalysis::default();
+            let mut analysis = RangeAnalysis::new(self.return_data_size_bound);
             analysis.compute(func, &cfg, &dom, &lpt);
             range_analysis = Some(analysis);
         }
