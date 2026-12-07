@@ -801,6 +801,22 @@ impl Pipeline {
         self
     }
 
+    /// The steps, in the order they run.
+    pub fn steps(&self) -> &[Step] {
+        &self.steps
+    }
+
+    /// Keeps the steps `keep_step` accepts and, in their function-pass
+    /// rounds, the passes `keep_pass` accepts.
+    pub fn retain(&mut self, keep_step: impl Fn(&Step) -> bool, keep_pass: impl Fn(Pass) -> bool) {
+        self.steps.retain(keep_step);
+        for step in &mut self.steps {
+            if let Step::FuncPasses(passes) = step {
+                passes.retain(|&pass| keep_pass(pass));
+            }
+        }
+    }
+
     /// Run the full pipeline on a module.
     ///
     /// Steps execute sequentially. [`Step::Inline`] mutates the module

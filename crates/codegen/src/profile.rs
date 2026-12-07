@@ -4,17 +4,19 @@
 use crate::{
     compile::OptLevel,
     isa::evm::{ImmediateMaterializationMode, LateCleanupProfile},
-    optim::Pipeline,
+    optim::{Pass, Pipeline, Step},
     stackalloc::StackifySearchProfile,
 };
 
-/// What a compile runs. [`OptLevel::profile`] gives each level's profile.
+/// What a compile runs. [`OptLevel::profile`] gives each level's profile,
+/// [`Profile::verified`] the verified profile.
 ///
 /// The module schedule and every switch drive the EVM backend; the native
 /// backends read only `level` and schedule with [`Pipeline::native`].
 #[derive(Debug, Clone)]
 pub struct Profile {
-    /// `O0`, `O1`, `Os` or `O2` for a level's profile.
+    /// `O0`, `O1`, `Os` or `O2` for a level's profile, `verified` for the
+    /// verified profile.
     pub name: &'static str,
     pub level: OptLevel,
     /// The module optimizer's schedule.
@@ -53,6 +55,27 @@ pub struct Profile {
     /// Outline shared terminal sequences into section helpers and merge equal
     /// private functions.
     pub section_merge: bool,
+}
+
+impl Profile {
+    /// The verified profile at `level`: the level's profile without the
+    /// module passes that have no checker and that no accepted contract
+    /// needs, `bit_scan`, `code_sink`, `loop_unroll_small`,
+    /// `merge_index_checks` and `promote_object_args`.
+    pub fn verified(level: OptLevel) -> Self {
+        let mut profile = level.profile();
+        profile.name = "verified";
+        profile.module.retain(
+            |step| !matches!(step, Step::PromoteObjectArgs),
+            |pass| {
+                !matches!(
+                    pass,
+                    Pass::BitScan | Pass::CodeSink | Pass::LoopUnrollSmall | Pass::MergeIndexChecks
+                )
+            },
+        );
+        profile
+    }
 }
 
 impl Default for Profile {
@@ -114,6 +137,77 @@ impl OptLevel {
             fallthrough_layout: optimized,
             late_block_merge: optimized,
             section_merge: optimized,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        compile::OptLevel,
+        optim::{Pass, Step},
+    };
+
+    use super::Profile;
+
+    /// The passes of each step, `None` for a module step.
+    fn schedule(profile: &Profile) -> Vec<(&'static str, Option<Vec<Pass>>)> {
+        profile
+            .module
+            .steps()
+            .iter()
+            .map(|step| match step {
+                Step::FuncPasses(passes) => (step.as_str(), Some(passes.clone())),
+                _ => (step.as_str(), None),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn verified_profile_drops_unchecked_module_passes() {
+        for level in [OptLevel::O1, OptLevel::Os] {
+            let unchecked = |pass: &Pass| {
+                matches!(
+                    pass,
+                    Pass::BitScan | Pass::CodeSink | Pass::LoopUnrollSmall | Pass::MergeIndexChecks
+                )
+            };
+            let expected: Vec<_> = schedule(&level.profile())
+                .into_iter()
+                .filter(|(step, _)| *step != "promote_object_args")
+                .map(|(step, passes)| {
+                    let passes = passes
+                        .map(|passes| passes.into_iter().filter(|pass| !unchecked(pass)).collect());
+                    (step, passes)
+                })
+                .collect();
+            let verified = Profile::verified(level);
+            assert_eq!(schedule(&verified), expected, "{level:?}");
+            // The level's schedule has each of them.
+            let level_passes: Vec<_> = schedule(&level.profile())
+                .into_iter()
+                .flat_map(|(_, passes)| passes.unwrap_or_default())
+                .collect();
+            for pass in [
+                Pass::BitScan,
+                Pass::CodeSink,
+                Pass::LoopUnrollSmall,
+                Pass::MergeIndexChecks,
+            ] {
+                assert!(level_passes.contains(&pass), "{level:?} runs {pass:?}");
+            }
+            assert_eq!(verified.name, "verified");
+            assert_eq!(
+                format!(
+                    "{:?}",
+                    Profile {
+                        name: "verified",
+                        module: verified.module.clone(),
+                        ..level.profile()
+                    }
+                ),
+                format!("{verified:?}")
+            );
         }
     }
 }
