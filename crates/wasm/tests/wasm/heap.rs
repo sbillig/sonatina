@@ -303,7 +303,7 @@ func public %f(v0.i32) -> i32 {
 }",
     ] {
         let errors = Compile::new(parse(source), WasmBackend::new())
-            .with_opt_level(OptLevel::O0)
+            .with_profile(OptLevel::O0.profile())
             .compile()
             .err()
             .unwrap_or_else(|| panic!("the module should be rejected:\n{source}"));

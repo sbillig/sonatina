@@ -10,7 +10,7 @@ use crate::{alias_execution, zero_values};
 
 fn compile_at(source: &str, level: OptLevel) -> Result<Vec<u8>, String> {
     Compile::new(parse(source), WasmBackend::new())
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .map(|artifact| artifact.into_bytes())
         .map_err(|errors| format!("{errors:?}"))

@@ -169,7 +169,7 @@ impl Backend for WasmBackend {
     type Error = WasmError;
 
     fn pipeline(&self, options: &BackendOptions) -> Pipeline {
-        Pipeline::native(options.opt_level)
+        Pipeline::native(options.profile.level)
     }
 
     fn compile_module(
@@ -187,7 +187,7 @@ impl Backend for WasmBackend {
             self.stack_bytes,
             self.host_allocator,
             self.heap_poison,
-            options.opt_level,
+            options.profile.level,
         )
         .map_err(|error| vec![error])?;
         dce::run(&mut translated.module);

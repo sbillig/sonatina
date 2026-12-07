@@ -28,7 +28,7 @@ fn emits_rv64_soft_float_elf_at_every_optimization_level() {
             .replace("$NATIVE_TARGET", &TargetTriple::SP1.to_string());
         let module = sonatina_parser::parse_module(&source).unwrap().module;
         let artifact = Compile::new(module, CraneliftObjectBackend::new())
-            .with_opt_level(level)
+            .with_profile(level.profile())
             .compile()
             .unwrap();
         let object = object::File::parse(artifact.as_bytes()).unwrap();
@@ -91,7 +91,7 @@ fn text_has_no_padding_between_functions() {
     for level in [OptLevel::O0, OptLevel::O2] {
         let module = parse(include_str!("../test_files/linked_abi.sntn"));
         let artifact = Compile::new(module, CraneliftObjectBackend::new())
-            .with_opt_level(level)
+            .with_profile(level.profile())
             .compile()
             .unwrap();
         let object = object::File::parse(artifact.as_bytes()).unwrap();
@@ -123,7 +123,7 @@ block0:
 "#;
     for level in [OptLevel::O0, OptLevel::O2] {
         let artifact = Compile::new(parse(source), CraneliftObjectBackend::new())
-            .with_opt_level(level)
+            .with_profile(level.profile())
             .compile()
             .unwrap();
         let object = object::File::parse(artifact.as_bytes()).unwrap();
@@ -174,7 +174,7 @@ block0:
 "#;
     for level in [OptLevel::O0, OptLevel::O2] {
         Compile::new(parse(source), CraneliftObjectBackend::new())
-            .with_opt_level(level)
+            .with_profile(level.profile())
             .compile()
             .unwrap();
     }
@@ -285,7 +285,7 @@ fn folded_functions_keep_their_pc_relative_pairs() {
         .compile_module(
             &parse(&source),
             &BackendOptions {
-                opt_level: OptLevel::O1,
+                profile: OptLevel::O1.profile(),
             },
         )
         .unwrap();

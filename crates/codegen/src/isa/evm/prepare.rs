@@ -951,7 +951,7 @@ fn prepare_machine_section_after_pipeline(
     let pre_analyses = StepRecorder::run_module_pass(pre.as_mut(), source_module, kind, || {
         compute_high_evm_pre_analyses(source_module, &funcs, backend, &ptr_escape)
     });
-    let pre_machine_steps = pre.map(|pre| pre.finish(backend.late_cleanup_profile));
+    let pre_machine_steps = pre.map(|pre| pre.finish(backend.profile.late_cleanup));
     let schedule = CallGraphSchedule::compute(source_module, &funcs);
     let fixed_reservations = scan_fixed_reservations(
         source_module,
@@ -1013,7 +1013,7 @@ fn prepare_machine_section_after_pipeline(
         run_machine_opt_pipeline(
             machine.work.module(),
             &funcs,
-            backend.late_cleanup_profile,
+            &backend.profile,
             backend.switch_lowering_strategy,
             backend.stackify_reach_depth,
             recorder.as_mut(),
@@ -1220,14 +1220,13 @@ fn prepare_machine_section_after_pipeline(
                     aliases: block_aliases,
                     emitted_block_order,
                 } = alias_plan;
-                let emitted_block_order = if backend.late_cleanup_profile != LateCleanupProfile::Off
-                {
+                let emitted_block_order = if backend.profile.fallthrough_layout {
                     machine.work.module().func_store.view(func, |function| {
                         rewrite_evm_local_fallthrough_layout(
                             function,
                             &block_aliases,
                             emitted_block_order,
-                            backend.late_cleanup_profile == LateCleanupProfile::Speed,
+                            backend.profile.late_cleanup == LateCleanupProfile::Speed,
                         )
                     })
                 } else {
@@ -1402,7 +1401,7 @@ fn prepare_machine_section_after_pipeline(
                         &placement,
                         &backend_spills.reserves,
                         lowered_blocks,
-                        recorder.finish(backend.late_cleanup_profile),
+                        recorder.finish(backend.profile.late_cleanup),
                         pre_machine_steps,
                     )
                 },

@@ -7,6 +7,7 @@ use crate::{
         pipeline::{Pass, run_function_pass_round},
         steps::StepRecorder,
     },
+    profile::Profile,
 };
 
 use super::{
@@ -31,19 +32,22 @@ const MACHINE_PASSES: &[Pass] = &[
 pub(crate) fn run_machine_opt_pipeline(
     module: &Module,
     funcs: &[FuncRef],
-    profile: LateCleanupProfile,
+    profile: &Profile,
     switch_strategy: SwitchLoweringStrategy,
     reach_depth: u8,
     mut recorder: Option<&mut StepRecorder>,
 ) -> Result<(), String> {
-    let run_passes = profile != LateCleanupProfile::Off;
     let _span = debug_span!(
         "sonatina.codegen.evm.machine.pipeline",
         funcs = funcs.len(),
-        passes = if run_passes { MACHINE_PASSES.len() } else { 0 }
+        passes = if profile.machine_round {
+            MACHINE_PASSES.len()
+        } else {
+            0
+        }
     )
     .entered();
-    if run_passes {
+    if profile.machine_round {
         let mut func_behavior_dirty = true;
         run_function_pass_round(
             module,
@@ -54,7 +58,7 @@ pub(crate) fn run_machine_opt_pipeline(
         );
     }
     let use_tree = match switch_strategy {
-        SwitchLoweringStrategy::Auto => profile == LateCleanupProfile::Speed,
+        SwitchLoweringStrategy::Auto => profile.late_cleanup == LateCleanupProfile::Speed,
         SwitchLoweringStrategy::Linear => false,
         SwitchLoweringStrategy::Tree => true,
     };
@@ -64,7 +68,7 @@ pub(crate) fn run_machine_opt_pipeline(
             lower_switches(function, reach_depth)
         });
     }
-    if profile == LateCleanupProfile::Size {
+    if profile.late_cleanup == LateCleanupProfile::Size {
         let kind = (
             MachinePassKind::BranchConditions,
             StepKind::BranchConditions,

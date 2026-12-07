@@ -3,11 +3,8 @@ use std::fmt::Write;
 use revm::primitives::{AccountInfo, Address, Bytes, Env, TransactTo, U256 as EvmU256, keccak256};
 use sonatina_codegen::{
     compile::{EvmCompile, OptLevel},
-    isa::evm::{
-        EvmBackend, ImmediateMaterializationMode, LateCleanupProfile, SwitchLoweringStrategy,
-    },
+    isa::evm::{EvmBackend, SwitchLoweringStrategy},
     object::{CompileOptions, compile_all_objects},
-    stackalloc::StackifySearchProfile,
 };
 use sonatina_ir::{U256, isa::evm::Evm};
 
@@ -16,36 +13,12 @@ use super::{
 };
 
 fn compile_switch(source: &str, strategy: SwitchLoweringStrategy, level: OptLevel) -> Vec<u8> {
-    let mut compiler = EvmCompile::new(parse_sona(source).module).with_opt_level(level);
+    let mut compiler = EvmCompile::new(parse_sona(source).module).with_profile(level.profile());
     let module = compiler.optimize();
-    // Configure the override using the complete public optimization profile, and
-    // cross-check Auto against EvmCompile below so profile drift fails the tests.
-    let (profile, search, mode) = match level {
-        OptLevel::O0 => (
-            LateCleanupProfile::Off,
-            StackifySearchProfile::Fast,
-            ImmediateMaterializationMode::Gas,
-        ),
-        OptLevel::O1 => (
-            LateCleanupProfile::Speed,
-            StackifySearchProfile::GreedyWide,
-            ImmediateMaterializationMode::Gas,
-        ),
-        OptLevel::O2 => (
-            LateCleanupProfile::Speed,
-            StackifySearchProfile::Exact,
-            ImmediateMaterializationMode::Balanced,
-        ),
-        OptLevel::Os => (
-            LateCleanupProfile::Size,
-            StackifySearchProfile::Exact,
-            ImmediateMaterializationMode::Size,
-        ),
-    };
+    // Override the switch lowering of the level's profile, and cross-check Auto
+    // against EvmCompile below.
     let backend = EvmBackend::new(Evm::new(module.ctx.triple))
-        .with_late_cleanup_profile(profile)
-        .with_stackify_search_profile(search)
-        .with_immediate_materialization_mode(mode)
+        .with_profile(level.profile())
         .with_switch_lowering_strategy(strategy);
     let artifacts = compile_all_objects(module, &backend, &CompileOptions::default())
         .expect("switch should compile");

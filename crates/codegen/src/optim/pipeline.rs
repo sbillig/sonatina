@@ -401,7 +401,7 @@ impl Step {
 /// tree) recomputes them from the current IR state. Module pipelines execute
 /// pass-major function rounds so cross-function behavior summaries stay fresh
 /// between passes.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Pipeline {
     steps: Vec<Step>,
     /// Configuration for all [`Step::Inline`] steps in this pipeline.

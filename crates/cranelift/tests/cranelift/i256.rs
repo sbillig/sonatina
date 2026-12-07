@@ -140,7 +140,7 @@ fn check_at(
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap_or_else(|errors| panic!("{source}\n{errors:?}"));
         let apply: Apply =
@@ -698,7 +698,7 @@ block2:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap_or_else(|errors| panic!("{level:?}: {errors:?}"));
         let apply: Apply =
@@ -1228,7 +1228,7 @@ block0:
                     parse_verified_native_module(&source),
                     CraneliftJitBackend::new(),
                 )
-                .with_opt_level(level)
+                .with_profile(level.profile())
                 .compile()
                 .unwrap_or_else(|errors| panic!("{ty} {op} {level:?}: {errors:?}"));
                 let apply: unsafe extern "C" fn(*const u8, *const u8, *const u8, *mut u8) =

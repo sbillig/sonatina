@@ -28,7 +28,7 @@ use sonatina_ir::{BlockId, Function, Module, module::FuncRef};
 use self::stack::{enter_frame_initialized, leave_frame};
 use super::{
     DYN_SP_SLOT, DynSpInitKind, DynamicFrameLayout, EvmBackend, EvmFunctionPlan, EvmSectionPlan,
-    FREE_PTR_SLOT, LateCleanupProfile,
+    FREE_PTR_SLOT,
     late_block_merge::run_late_block_merge,
     machine::{
         lazy_frame::{FrameSite, LazyFramePlan},
@@ -229,7 +229,7 @@ impl<'a> EvmMachineFunctionLowering<'a> {
             .entered();
             prune_redundant_opcode_sequences(&mut vcode, &emitted_block_order);
         }
-        if self.backend.late_cleanup_profile != LateCleanupProfile::Off {
+        if self.backend.profile.late_block_merge {
             let _span = trace_span!(
                 "sonatina.codegen.evm.lower_prepared_machine_function.late_block_merge"
             )
@@ -242,7 +242,7 @@ impl<'a> EvmMachineFunctionLowering<'a> {
                         .layout
                         .entry_block()
                         .expect("prepared lowering requires an entry block"),
-                    self.backend.late_cleanup_profile,
+                    self.backend.profile.late_cleanup,
                 );
             });
             prune_redundant_opcode_sequences(&mut vcode, &emitted_block_order);

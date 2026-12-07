@@ -103,7 +103,7 @@ fn wide_division_stays_within_text_budget() {
                     wide_division_module(width, op),
                     CraneliftObjectBackend::new(),
                 )
-                .with_opt_level(level)
+                .with_profile(level.profile())
                 .compile()
                 .unwrap();
                 let object = object::File::parse(artifact.as_bytes()).unwrap();
@@ -144,7 +144,7 @@ fn aggregate_construction_has_linear_code_size_and_executes_large_arrays() {
                 module.clone_for_funcs(&module.funcs()),
                 CraneliftObjectBackend::new(),
             )
-            .with_opt_level(level)
+            .with_profile(level.profile())
             .compile()
             .unwrap();
             let object = object::File::parse(artifact.as_bytes()).unwrap();
@@ -160,7 +160,7 @@ fn aggregate_construction_has_linear_code_size_and_executes_large_arrays() {
             #[cfg(feature = "jit")]
             {
                 let artifact = Compile::new(module, CraneliftJitBackend::new())
-                    .with_opt_level(level)
+                    .with_profile(level.profile())
                     .compile()
                     .unwrap();
                 let construct: unsafe extern "C" fn(*mut u8, u8) =
@@ -205,7 +205,7 @@ fn unread_i256_argument_limbs_are_not_loaded() {
             .unwrap()
             .module;
         let artifact = Compile::new(module, CraneliftObjectBackend::new())
-            .with_opt_level(OptLevel::O2)
+            .with_profile(OptLevel::O2.profile())
             .compile()
             .unwrap();
         text_size(artifact.as_bytes())
@@ -261,7 +261,7 @@ block0:
         );
         let module = sonatina_parser::parse_module(&source).unwrap().module;
         let artifact = Compile::new(module, CraneliftObjectBackend::new())
-            .with_opt_level(OptLevel::O0)
+            .with_profile(OptLevel::O0.profile())
             .compile()
             .unwrap();
         text_size(artifact.as_bytes())
@@ -351,7 +351,7 @@ block0:
         );
         let module = sonatina_parser::parse_module(&source).unwrap().module;
         let artifact = Compile::new(module, CraneliftObjectBackend::new())
-            .with_opt_level(OptLevel::O2)
+            .with_profile(OptLevel::O2.profile())
             .compile()
             .unwrap();
         text_size(artifact.as_bytes())
@@ -395,7 +395,7 @@ block0:
                 module.clone_for_funcs(&module.funcs()),
                 CraneliftObjectBackend::new(),
             )
-            .with_opt_level(level)
+            .with_profile(level.profile())
             .compile()
             .unwrap();
             let bytes = artifact.as_bytes();
@@ -413,7 +413,7 @@ block0:
                     module.clone_for_funcs(&module.funcs()),
                     CraneliftJitBackend::new(),
                 )
-                .with_opt_level(level)
+                .with_profile(level.profile())
                 .compile()
                 .unwrap();
                 let copy: unsafe extern "C" fn(*mut i64, *mut i64, *mut i64) =
@@ -485,7 +485,7 @@ block0:
                 module.clone_for_funcs(&module.funcs()),
                 CraneliftObjectBackend::new(),
             )
-            .with_opt_level(level)
+            .with_profile(level.profile())
             .compile()
             .unwrap();
             assert_eq!(
@@ -545,7 +545,7 @@ fn loads_pass_other_loads_to_their_uses() {
                 module.clone_for_funcs(&module.funcs()),
                 CraneliftJitBackend::new(),
             )
-            .with_opt_level(OptLevel::O2)
+            .with_profile(OptLevel::O2.profile())
             .compile()
             .unwrap();
             let mix: unsafe extern "C" fn(*const i64, *const i64, i64) -> i64 =
@@ -559,7 +559,7 @@ fn loads_pass_other_loads_to_their_uses() {
             assert_eq!(unsafe { mix(a.as_ptr(), b.as_ptr(), 5) }, expected);
         }
         let artifact = Compile::new(module, CraneliftObjectBackend::new())
-            .with_opt_level(OptLevel::O2)
+            .with_profile(OptLevel::O2.profile())
             .compile()
             .unwrap();
         text_size(artifact.as_bytes())
@@ -610,7 +610,7 @@ block0:
             .compile_module(
                 &module,
                 &BackendOptions {
-                    opt_level: OptLevel::O2,
+                    profile: OptLevel::O2.profile(),
                 },
             )
             .unwrap();
@@ -621,7 +621,7 @@ block0:
                 .compile_module(
                     &module,
                     &BackendOptions {
-                        opt_level: OptLevel::O2,
+                        profile: OptLevel::O2.profile(),
                     },
                 )
                 .unwrap();
@@ -740,7 +740,12 @@ block0:
         assert!(!report.has_errors(), "{report}");
         for level in [OptLevel::O0, OptLevel::O2] {
             let artifact = CraneliftObjectBackend::new()
-                .compile_module(&module, &BackendOptions { opt_level: level })
+                .compile_module(
+                    &module,
+                    &BackendOptions {
+                        profile: level.profile(),
+                    },
+                )
                 .unwrap();
             assert_eq!(
                 references(artifact.as_bytes(), "memcpy"),
@@ -825,7 +830,12 @@ block0:
         assert!(!report.has_errors(), "{report}");
         for level in [OptLevel::O0, OptLevel::O2] {
             let artifact = CraneliftObjectBackend::new()
-                .compile_module(&module, &BackendOptions { opt_level: level })
+                .compile_module(
+                    &module,
+                    &BackendOptions {
+                        profile: level.profile(),
+                    },
+                )
                 .unwrap();
             assert_eq!(
                 references(artifact.as_bytes(), "memcpy"),
@@ -878,7 +888,12 @@ block0:
         assert!(!report.has_errors(), "{report}");
         for level in [OptLevel::O0, OptLevel::O2] {
             let artifact = CraneliftObjectBackend::new()
-                .compile_module(&module, &BackendOptions { opt_level: level })
+                .compile_module(
+                    &module,
+                    &BackendOptions {
+                        profile: level.profile(),
+                    },
+                )
                 .unwrap();
             assert_eq!(
                 references(artifact.as_bytes(), "memcpy"),
@@ -935,7 +950,12 @@ block0:
         assert!(!report.has_errors(), "{report}");
         for level in [OptLevel::O0, OptLevel::O2] {
             let artifact = CraneliftObjectBackend::new()
-                .compile_module(&module, &BackendOptions { opt_level: level })
+                .compile_module(
+                    &module,
+                    &BackendOptions {
+                        profile: level.profile(),
+                    },
+                )
                 .unwrap();
             assert_eq!(
                 references(artifact.as_bytes(), "memcpy"),
@@ -963,7 +983,7 @@ fn wide_division_release_profile() {
                     module.clone_for_funcs(&module.funcs()),
                     CraneliftObjectBackend::new(),
                 )
-                .with_opt_level(level);
+                .with_profile(level.profile());
                 let start = Instant::now();
                 let artifact = compiler.compile().unwrap();
                 compile_times.push(start.elapsed());
@@ -976,7 +996,7 @@ fn wide_division_release_profile() {
             }
             compile_times.sort_unstable();
             let artifact = Compile::new(module, CraneliftJitBackend::new())
-                .with_opt_level(level)
+                .with_profile(level.profile())
                 .compile()
                 .unwrap();
             let divide: unsafe extern "C" fn(*const u8, *const u8, *mut u8) =
@@ -1031,7 +1051,7 @@ block0:
     );
     let module = sonatina_parser::parse_module(&source).unwrap().module;
     let artifact = Compile::new(module, CraneliftJitBackend::new())
-        .with_opt_level(OptLevel::O2)
+        .with_profile(OptLevel::O2.profile())
         .compile()
         .unwrap();
     let mulmod: unsafe extern "C" fn(*mut [u64; 4], *const [u64; 4], *const [u64; 4]) =
@@ -1065,7 +1085,7 @@ block0:
 fn generic_pipeline_emits_a_host_object() {
     let isa = native_isa(host_architecture());
     let artifact = Compile::new(return_constant_module(&isa), CraneliftObjectBackend::new())
-        .with_opt_level(OptLevel::O2)
+        .with_profile(OptLevel::O2.profile())
         .compile()
         .expect("host object compilation should succeed");
     let bytes = artifact.as_bytes();
@@ -1119,7 +1139,7 @@ block0:
         .unwrap()
         .module;
     let artifact = Compile::new(module, CraneliftObjectBackend::new())
-        .with_opt_level(OptLevel::O0)
+        .with_profile(OptLevel::O0.profile())
         .compile()
         .unwrap();
     let object = object::File::parse(artifact.as_bytes()).unwrap();
@@ -1166,7 +1186,7 @@ block0:
         .unwrap()
         .module;
     let artifact = Compile::new(module, CraneliftObjectBackend::new())
-        .with_opt_level(OptLevel::O0)
+        .with_profile(OptLevel::O0.profile())
         .compile()
         .unwrap();
     let object = object::File::parse(artifact.as_bytes()).unwrap();
@@ -1208,7 +1228,7 @@ block2:
         );
         let module = sonatina_parser::parse_module(&source).unwrap().module;
         let artifact = Compile::new(module, CraneliftObjectBackend::new())
-            .with_opt_level(OptLevel::O2)
+            .with_profile(OptLevel::O2.profile())
             .compile()
             .unwrap();
         reference_offsets(artifact.as_bytes(), "slow")
@@ -1234,7 +1254,7 @@ fn object_backend_compiles_direct_i128_signatures_and_calls() {
         let report = verify_module(&module, &VerifierConfig::for_level(VerificationLevel::Full));
         assert!(!report.has_errors(), "{report}");
         let artifact = Compile::new(module, CraneliftObjectBackend::new())
-            .with_opt_level(level)
+            .with_profile(level.profile())
             .compile()
             .unwrap();
         let object = object::File::parse(artifact.as_bytes()).unwrap();
@@ -1275,7 +1295,7 @@ block0:
         let report = verify_module(&module, &VerifierConfig::for_level(VerificationLevel::Full));
         assert!(!report.has_errors(), "{report}");
         let artifact = Compile::new(module, CraneliftObjectBackend::new())
-            .with_opt_level(level)
+            .with_profile(level.profile())
             .compile()
             .unwrap();
         let object = object::File::parse(artifact.as_bytes()).unwrap();
@@ -1596,7 +1616,12 @@ fn compile_object_at(source: &str, level: OptLevel) -> Vec<u8> {
     let report = verify_module(&module, &VerifierConfig::for_level(VerificationLevel::Full));
     assert!(!report.has_errors(), "{report}");
     CraneliftObjectBackend::new()
-        .compile_module(&module, &BackendOptions { opt_level: level })
+        .compile_module(
+            &module,
+            &BackendOptions {
+                profile: level.profile(),
+            },
+        )
         .unwrap()
         .into_bytes()
 }

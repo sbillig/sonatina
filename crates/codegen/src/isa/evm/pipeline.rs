@@ -29,8 +29,8 @@ use crate::{
 use sonatina_ir::{Module, module::FuncRef};
 
 use super::{
-    EvmBackend, LateCleanupProfile, PtrEscapeSummaries, collect_unsupported_evm_calls,
-    compute_ptr_escape_summaries, promote_local_mallocs, validate_supported_lowering_ir,
+    EvmBackend, PtrEscapeSummaries, collect_unsupported_evm_calls, compute_ptr_escape_summaries,
+    promote_local_mallocs, validate_supported_lowering_ir,
 };
 
 /// The rounds of passes of the cleanup of the aggregates after the legalization
@@ -134,7 +134,7 @@ impl<'a> EvmPipeline<'a> {
             ptr_escape: None,
             recorder: None,
         };
-        let optional_cleanup = self.backend.late_cleanup_profile != LateCleanupProfile::Off;
+        let profile = &self.backend.profile;
         ctx.recorder = self
             .backend
             .record_lowering
@@ -142,7 +142,14 @@ impl<'a> EvmPipeline<'a> {
         let _span = info_span!(
             "sonatina.codegen.evm.pipeline.run",
             funcs = ctx.funcs.len(),
-            phases = if optional_cleanup { 10 } else { 7 }
+            phases = 7 + [
+                profile.object_combine,
+                profile.aggregate_cleanup,
+                profile.raw_memory_cleanup,
+            ]
+            .into_iter()
+            .filter(|&on| on)
+            .count()
         )
         .entered();
 
@@ -158,7 +165,7 @@ impl<'a> EvmPipeline<'a> {
                 Some(StepKind::ObjectCombine),
             ),
             |ctx| {
-                if optional_cleanup {
+                if profile.object_combine {
                     ctx.run_phase(
                         "object_combine",
                         "optional",
@@ -175,7 +182,7 @@ impl<'a> EvmPipeline<'a> {
             EvmPipelineContext::run_object_abi_and_type_lowering,
         )?;
         // The passes are recorded, empty, where the phase does not run.
-        if optional_cleanup {
+        if profile.aggregate_cleanup {
             ctx.run_phase(
                 "aggregate_cleanup",
                 "optional",
@@ -199,7 +206,7 @@ impl<'a> EvmPipeline<'a> {
             "mandatory",
             EvmPipelineContext::run_memory_legalization,
         )?;
-        if optional_cleanup {
+        if profile.raw_memory_cleanup {
             ctx.run_phase(
                 "raw_memory_cleanup",
                 "optional",
@@ -361,7 +368,7 @@ impl EvmPipelineContext<'_> {
         // Specializing clones functions, which O0 output leaves out. What follows it
         // runs only if it changed something; the passes are recorded, empty, where
         // they do not run.
-        let specialize = self.backend.late_cleanup_profile != LateCleanupProfile::Off;
+        let specialize = self.backend.profile.constref_specialization;
         let specialized = specialize
             && self.record_pass_before_prune(
                 (
@@ -411,7 +418,7 @@ impl EvmPipelineContext<'_> {
         let module = self.work.module();
         ObjectAggregateAbi::default().lower_to_memory(
             module,
-            self.backend.late_cleanup_profile != LateCleanupProfile::Off,
+            self.backend.profile.object_abi_cleanup,
             self.recorder.as_mut(),
         )?;
         self.record_pass(
@@ -426,7 +433,7 @@ impl EvmPipelineContext<'_> {
         self.func_behavior_dirty = true;
         // Only `-O0` runs the cleanup; the pass is recorded, empty and reading no behavior, where it does not.
         let kind = MachinePassKind::PostEvmLegalizeCfgCleanup;
-        if self.backend.late_cleanup_profile == LateCleanupProfile::Off {
+        if self.backend.profile.post_legalize_cfg_cleanup {
             self.record_pass((kind, Some(StepKind::PostEvmLegalizeCfgCleanup)), |ctx| {
                 ctx.run_pass_round("post_evm_legalize", &[Pass::CfgCleanup]);
             });
@@ -615,7 +622,7 @@ impl EvmPipelineContext<'_> {
         // output leaves to lowering.
         let kind = (MachinePassKind::PromoteMallocs, StepKind::PromoteMallocs);
         let promoted = StepRecorder::run_module_pass(self.recorder.as_mut(), module, kind, || {
-            self.backend.late_cleanup_profile != LateCleanupProfile::Off
+            self.backend.profile.malloc_promotion
                 && promote_local_mallocs(module, &self.funcs, self.backend, &summaries)
         });
         if changed || promoted {
@@ -666,9 +673,11 @@ impl EvmPipelineContext<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::{
-        isa::evm::test_util::{osaka_backend, prepare_root},
+        isa::evm::{
+            LateCleanupProfile,
+            test_util::{late_cleanup_profile, osaka_backend, prepare_root},
+        },
         test_support::{lookup_func, parse_test_module},
     };
 
@@ -682,7 +691,7 @@ mod tests {
         let module = parse_test_module(include_str!("../../../test_files/evm/unit_values.sntn"));
         let entry = lookup_func(&module, "entry");
         for profile in [LateCleanupProfile::Speed, LateCleanupProfile::Size] {
-            let backend = osaka_backend().with_late_cleanup_profile(profile);
+            let backend = osaka_backend().with_profile(late_cleanup_profile(profile));
             if let Err(err) = prepare_root(&module, &backend, entry) {
                 panic!("{profile:?}: {err}");
             }

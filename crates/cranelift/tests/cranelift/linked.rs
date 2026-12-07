@@ -35,7 +35,7 @@ block0:
     for level in [OptLevel::O0, OptLevel::O2] {
         let module = sonatina_parser::parse_module(&source).unwrap().module;
         let artifact = Compile::new(module, CraneliftObjectBackend::new())
-            .with_opt_level(level)
+            .with_profile(level.profile())
             .compile()
             .unwrap();
         assert!(imports(artifact.as_bytes(), "environ"), "{level:?}");
@@ -101,7 +101,7 @@ int main(void) {
         let report = verify_module(&module, &VerifierConfig::for_level(VerificationLevel::Full));
         assert!(!report.has_errors(), "{report}");
         let artifact = Compile::new(module, CraneliftObjectBackend::new())
-            .with_opt_level(level)
+            .with_profile(level.profile())
             .compile()
             .unwrap();
         for name in ["memcpy", "memset", "malloc"] {
@@ -151,12 +151,17 @@ fn linked_c_executable_exercises_native_abi_and_shared_globals() {
             // which may specialize private signatures before native codegen.
             let artifact = if optimize_ir {
                 Compile::new(module, CraneliftObjectBackend::new())
-                    .with_opt_level(level)
+                    .with_profile(level.profile())
                     .compile()
                     .unwrap()
             } else {
                 CraneliftObjectBackend::new()
-                    .compile_module(&module, &BackendOptions { opt_level: level })
+                    .compile_module(
+                        &module,
+                        &BackendOptions {
+                            profile: level.profile(),
+                        },
+                    )
                     .unwrap()
             };
             let directory = Builder::new()
@@ -241,7 +246,7 @@ int main(int argc, char **argv) {
         let report = verify_module(&module, &VerifierConfig::for_level(VerificationLevel::Full));
         assert!(!report.has_errors(), "{report}");
         let artifact = Compile::new(module, CraneliftObjectBackend::new())
-            .with_opt_level(level)
+            .with_profile(level.profile())
             .compile()
             .unwrap();
         let directory = Builder::new()
@@ -315,7 +320,12 @@ int main(void) {
         let report = verify_module(&module, &VerifierConfig::for_level(VerificationLevel::Full));
         assert!(!report.has_errors(), "{report}");
         let artifact = CraneliftObjectBackend::new()
-            .compile_module(&module, &BackendOptions { opt_level: level })
+            .compile_module(
+                &module,
+                &BackendOptions {
+                    profile: level.profile(),
+                },
+            )
             .unwrap();
         let directory = Builder::new()
             .prefix("sonatina-native-frame-")
@@ -448,7 +458,7 @@ int main(void) {
         let report = verify_module(&module, &VerifierConfig::for_level(VerificationLevel::Full));
         assert!(!report.has_errors(), "{report}");
         let artifact = Compile::new(module, CraneliftObjectBackend::new())
-            .with_opt_level(level)
+            .with_profile(level.profile())
             .compile()
             .unwrap();
         // An unoptimized build keeps every function.

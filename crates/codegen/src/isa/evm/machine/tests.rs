@@ -1,6 +1,7 @@
 use std::{collections::BTreeSet, sync::Arc};
 
 use crate::{
+    compile::OptLevel,
     domtree::DomTree,
     isa::evm::test_util::osaka_triple,
     loop_analysis::LoopTree,
@@ -446,7 +447,7 @@ fn machine_gvn_folds_word_bool_constant_without_zext() {
     run_machine_opt_pipeline(
         &module,
         &[func_ref],
-        LateCleanupProfile::Speed,
+        &OptLevel::O1.profile(),
         SwitchLoweringStrategy::Auto,
         16,
         None,
@@ -493,7 +494,7 @@ fn machine_known_bits_drops_mask_on_mstore8_value() {
     run_machine_opt_pipeline(
         &module,
         &[func_ref],
-        LateCleanupProfile::Speed,
+        &OptLevel::O1.profile(),
         SwitchLoweringStrategy::Auto,
         16,
         None,
@@ -514,7 +515,7 @@ fn machine_steps_record_demanded_bits_of_dropped_mask() {
     run_machine_opt_pipeline(
         &module,
         &[func_ref],
-        LateCleanupProfile::Speed,
+        &OptLevel::O1.profile(),
         SwitchLoweringStrategy::Auto,
         16,
         Some(&mut recorder),
@@ -610,7 +611,7 @@ fn machine_known_bits_drops_mask_on_mstore8_value_in_loop() {
     run_machine_opt_pipeline(
         &module,
         &[func_ref],
-        LateCleanupProfile::Speed,
+        &OptLevel::O1.profile(),
         SwitchLoweringStrategy::Auto,
         16,
         None,
@@ -690,7 +691,7 @@ fn machine_gvn_accepts_truthy_word_branch_condition() {
     run_machine_opt_pipeline(
         &module,
         &[func_ref],
-        LateCleanupProfile::Speed,
+        &OptLevel::O1.profile(),
         SwitchLoweringStrategy::Auto,
         16,
         None,
@@ -963,7 +964,7 @@ fn machine_pipeline_keeps_mask_after_decided_word_compare() {
     run_machine_opt_pipeline(
         &module,
         &[func_ref],
-        LateCleanupProfile::Speed,
+        &OptLevel::O1.profile(),
         SwitchLoweringStrategy::Auto,
         16,
         None,
@@ -1071,7 +1072,7 @@ fn machine_pipeline_keeps_compare_under_word_not_branch() {
     run_machine_opt_pipeline(
         &module,
         &[func_ref],
-        LateCleanupProfile::Speed,
+        &OptLevel::O1.profile(),
         SwitchLoweringStrategy::Auto,
         16,
         None,

@@ -11,7 +11,7 @@ fn direct_i128_arguments_returns_and_internal_calls_preserve_both_words() {
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap();
         // Six i128 arguments exhaust the argument registers on both supported
@@ -133,7 +133,7 @@ block0:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap();
         let run: unsafe extern "C" fn(i64, *const u8, *mut u8) =
@@ -326,7 +326,7 @@ block0:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap();
         let run: unsafe extern "C" fn(i64, *mut u8, i32) -> i64 =
@@ -515,7 +515,7 @@ block0:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap();
         let run: unsafe extern "C" fn(i64, i64, *mut u8) -> i64 =
@@ -632,7 +632,7 @@ block2:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap();
         let run: unsafe extern "C" fn(i64, *mut u8, *const u64) -> i64 =
@@ -768,7 +768,7 @@ block2:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap();
         let run: unsafe extern "C" fn(i64, *mut u8, *mut u8) -> i64 =
@@ -896,7 +896,7 @@ func public %run(v0.i64) -> i64 {
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap();
         let first: unsafe extern "C" fn() -> i32 =
@@ -935,7 +935,7 @@ func public %third() -> i8 {
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap();
         let data: unsafe extern "C" fn() -> *const [u8; 4] =
@@ -970,7 +970,7 @@ func public %format(v0.*i8, v1.i64, v2.*i8, v3.*i8, v4.*i8, v5.i64) -> i32 {
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap();
         let format: unsafe extern "C" fn(

@@ -1,4 +1,7 @@
-use super::{test_util::osaka_backend, *};
+use super::{
+    test_util::{late_cleanup_profile, osaka_backend},
+    *,
+};
 use crate::{
     analysis::func_behavior,
     compile::{OptLevel, evm_backend_for_module},
@@ -113,7 +116,7 @@ fn fixtures_store_exactly_the_spills_they_reload() {
                             .func_sig(*func, |sig| sig.linkage().has_definition())
                 })
                 .collect();
-            let prepared = evm_backend_for_module(&parsed.module, level)
+            let prepared = evm_backend_for_module(&parsed.module, &level.profile())
                 .unwrap()
                 .with_stackify_reach_depth(reach)
                 .prepare_section(SectionWorkModule::from_roots(
@@ -313,7 +316,7 @@ fn free_ptr_restore_preserves_heap_published_by_a_callee() {
     ))
     .expect("module parses");
     // O0 output never restores the free pointer.
-    let backend = osaka_backend().with_late_cleanup_profile(LateCleanupProfile::Speed);
+    let backend = osaka_backend().with_profile(late_cleanup_profile(LateCleanupProfile::Speed));
     let entry = find_func(&parsed.module, "entry");
     let placement = compute_test_memory_placement(&parsed.module, &backend, entry, &[]);
     assert!(
@@ -385,7 +388,7 @@ block0:
     )
     .expect("module parses");
     // O0 output never restores the free pointer.
-    let backend = osaka_backend().with_late_cleanup_profile(LateCleanupProfile::Speed);
+    let backend = osaka_backend().with_profile(late_cleanup_profile(LateCleanupProfile::Speed));
     let entry = find_func(&parsed.module, "entry");
     let placement = compute_test_memory_placement(&parsed.module, &backend, entry, &[]);
     let restores = |name| placement.funcs[&find_func(&parsed.module, name)].restores_free_ptr;
@@ -692,7 +695,7 @@ fn rpo_from_src(src: &str) -> Vec<u32> {
 fn lowered_opcodes(src: &str) -> Vec<u8> {
     let parsed = parse_module(src).expect("module parses");
     let f = find_func(&parsed.module, "main");
-    let backend = osaka_backend().with_late_cleanup_profile(LateCleanupProfile::Speed);
+    let backend = osaka_backend().with_profile(late_cleanup_profile(LateCleanupProfile::Speed));
     let prepared = backend
         .prepare_section(work_module_with_entry(&parsed.module, &[f], f))
         .expect("prepare should succeed");
@@ -1720,7 +1723,7 @@ fn prepared_func_dump(src: &str, func_name: &str, profile: LateCleanupProfile) -
     let parsed = parse_module(src).expect("module parses");
     let funcs = parsed.module.funcs();
     let entry = find_func(&parsed.module, func_name);
-    let backend = osaka_backend().with_late_cleanup_profile(profile);
+    let backend = osaka_backend().with_profile(late_cleanup_profile(profile));
     let prepared = backend
         .prepare_section(work_module_with_entry(&parsed.module, &funcs, entry))
         .expect("prepare should succeed");
@@ -3162,7 +3165,7 @@ block0:
         (LateCleanupProfile::Size, 1),
     ] {
         let prepared = osaka_backend()
-            .with_late_cleanup_profile(profile)
+            .with_profile(late_cleanup_profile(profile))
             .prepare_section(work_module_with_entry(&parsed.module, &funcs, entry))
             .expect("prepare should succeed");
         let plan = &prepared.function_plan(entry).expect("entry plan").mem_plan;
@@ -3254,7 +3257,7 @@ block0:
             LateCleanupProfile::Size,
         ] {
             let prepared = osaka_backend()
-                .with_late_cleanup_profile(profile)
+                .with_profile(late_cleanup_profile(profile))
                 .prepare_section(work_module_with_entry(&module, &funcs, entry))
                 .expect("prepare should succeed");
             assert_eq!(
@@ -3626,7 +3629,7 @@ object @Contract {
         vendor: Vendor::Ethereum,
         operating_system: OperatingSystem::Evm(EvmVersion::Osaka),
     }))
-    .with_late_cleanup_profile(LateCleanupProfile::Speed);
+    .with_profile(late_cleanup_profile(LateCleanupProfile::Speed));
     let prepared = backend
         .prepare_section(work_module_with_entry(
             &parsed.module,
@@ -3711,7 +3714,7 @@ object @Contract {
         vendor: Vendor::Ethereum,
         operating_system: OperatingSystem::Evm(EvmVersion::Osaka),
     }))
-    .with_late_cleanup_profile(LateCleanupProfile::Speed);
+    .with_profile(late_cleanup_profile(LateCleanupProfile::Speed));
     let prepared = backend
         .prepare_section(work_module_with_entry(
             &parsed.module,
@@ -3786,7 +3789,7 @@ object @Contract {
     let funcs = parsed.module.funcs();
     let verify = find_func(&parsed.module, "verify");
     let entry = find_func(&parsed.module, "entry");
-    let backend = osaka_backend().with_late_cleanup_profile(LateCleanupProfile::Speed);
+    let backend = osaka_backend().with_profile(late_cleanup_profile(LateCleanupProfile::Speed));
     let prepared = backend
         .prepare_section(work_module_with_entry(&parsed.module, &funcs, entry))
         .expect("prepare should succeed");
@@ -3839,7 +3842,7 @@ object @Contract {
     let funcs = parsed.module.funcs();
     let verify = find_func(&parsed.module, "verify");
     let entry = find_func(&parsed.module, "entry");
-    let backend = osaka_backend().with_late_cleanup_profile(LateCleanupProfile::Speed);
+    let backend = osaka_backend().with_profile(late_cleanup_profile(LateCleanupProfile::Speed));
     let prepared = backend
         .prepare_section(work_module_with_entry(&parsed.module, &funcs, entry))
         .expect("prepare should succeed");
@@ -3881,13 +3884,13 @@ fn prepare_section_runs_raw_memory_cleanup_after_memory_legalize() {
         vendor: Vendor::Ethereum,
         operating_system: OperatingSystem::Evm(EvmVersion::Osaka),
     }))
-    .with_late_cleanup_profile(LateCleanupProfile::Off);
+    .with_profile(late_cleanup_profile(LateCleanupProfile::Off));
     let speed_backend = EvmBackend::new(Evm::new(TargetTriple {
         architecture: Architecture::Evm,
         vendor: Vendor::Ethereum,
         operating_system: OperatingSystem::Evm(EvmVersion::Osaka),
     }))
-    .with_late_cleanup_profile(LateCleanupProfile::Speed);
+    .with_profile(late_cleanup_profile(LateCleanupProfile::Speed));
     let entry = find_func(&parsed.module, "entry");
     let count_insts = |prepared: &EvmPreparedSection| {
         prepared.module().func_store.view(entry, |function| {
@@ -3954,7 +3957,7 @@ block0:
     let funcs = parsed.module.funcs();
     let entry = find_func(&parsed.module, "entry");
     let prepared = osaka_backend()
-        .with_late_cleanup_profile(LateCleanupProfile::Off)
+        .with_profile(late_cleanup_profile(LateCleanupProfile::Off))
         .prepare_section(work_module_with_entry(&parsed.module, &funcs, entry))
         .expect("zero-sized callee-visible alloca should lower without optional cleanup");
     let plan = prepared.function_plan(entry).expect("entry plan");
@@ -5031,7 +5034,7 @@ object @Contract {
         assert!(stamped_le);
     });
 
-    let backend = osaka_backend().with_late_cleanup_profile(LateCleanupProfile::Off);
+    let backend = osaka_backend().with_profile(late_cleanup_profile(LateCleanupProfile::Off));
     let prepared = backend
         .prepare_section(work_module_with_entry(&parsed.module, &[runtime], runtime))
         .expect("prepare should succeed");
@@ -5204,7 +5207,7 @@ block2:
 "#,
     )
     .expect("module parses");
-    let backend = osaka_backend().with_late_cleanup_profile(LateCleanupProfile::Speed);
+    let backend = osaka_backend().with_profile(late_cleanup_profile(LateCleanupProfile::Speed));
     let entry = find_func(&parsed.module, "main");
     let prepared = backend
         .prepare_section(work_module_with_entry(&parsed.module, &[entry], entry))

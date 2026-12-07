@@ -12,7 +12,7 @@ use sonatina_parser::parse_module;
 /// The lowering record of each section of `source` compiled at `opt`.
 fn records(source: &str, opt: OptLevel) -> Vec<SectionLowering> {
     EvmCompile::new(parse_module(source).expect("the module parses").module)
-        .with_opt_level(opt)
+        .with_profile(opt.profile())
         .with_lowering_record(true)
         .compile()
         .expect("the module compiles")

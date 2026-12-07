@@ -29,7 +29,7 @@ block0:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap();
         let exercise: unsafe extern "C" fn(u64) -> i64 =
@@ -73,7 +73,7 @@ block0:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap();
         let exercise: unsafe extern "C" fn(u8) -> i64 =
@@ -119,7 +119,7 @@ block2:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap();
         let exercise: unsafe extern "C" fn(i64) -> i64 =
@@ -192,7 +192,7 @@ block2:
                 parse_verified_native_module(&source),
                 CraneliftJitBackend::new(),
             )
-            .with_opt_level(level)
+            .with_profile(level.profile())
             .compile()
             .err()
             .expect("overlapping pointer must be rejected");
@@ -248,7 +248,7 @@ block2:
                     parse_verified_native_module(&source),
                     CraneliftJitBackend::new(),
                 )
-                .with_opt_level(level)
+                .with_profile(level.profile())
                 .compile();
                 if carries_old_alias {
                     let errors = result
@@ -316,7 +316,7 @@ block5:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap();
         let exercise: unsafe extern "C" fn(i64) -> i64 =
@@ -374,7 +374,7 @@ block0:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap_or_else(|errors| panic!("{level:?}: {errors:?}"));
         let exercise: unsafe extern "C" fn(i64) -> i64 =
@@ -428,7 +428,7 @@ block0:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap_or_else(|errors| panic!("{level:?}: {errors:?}"));
         let exercise: unsafe extern "C" fn(i64) -> i64 =
@@ -481,7 +481,7 @@ block0:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap_or_else(|errors| panic!("{level:?}: {errors:?}"));
         let exercise: unsafe extern "C" fn(i64) -> i64 =
@@ -522,7 +522,7 @@ block2:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap_or_else(|errors| panic!("{level:?}: {errors:?}"));
         let exercise: unsafe extern "C" fn(i64) -> i64 =

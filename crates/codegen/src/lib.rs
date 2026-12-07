@@ -7,6 +7,7 @@ pub mod compile;
 
 pub use backend::{Backend, BackendOptions};
 pub use compile::{Compile, EvmCompile, EvmCompiler, OptInstId, OptLevel};
+pub use profile::Profile;
 pub mod critical_edge;
 pub mod domtree;
 pub mod isa;
@@ -17,6 +18,7 @@ pub mod module_analysis;
 pub mod object;
 pub mod optim;
 pub mod post_domtree;
+pub mod profile;
 pub mod range_analysis;
 pub mod stackalloc;
 #[cfg(test)]

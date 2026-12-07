@@ -255,7 +255,7 @@ fn compile_fully_stamped(
 ) -> (Vec<ObjectArtifact>, BTreeMap<u32, String>, StampedSet) {
     let parsed = parse_module(source).expect("fixture parses");
     let mut compile = EvmCompile::new(parsed.module)
-        .with_opt_level(opt)
+        .with_profile(opt.profile())
         .with_observability(true);
 
     // Content-derived expectations plus the full stamped-id domain.
@@ -307,7 +307,7 @@ fn compile_fully_stamped(
 fn stamp_all_and_compile(source: &str, opt: OptLevel) -> Vec<ObjectArtifact> {
     let parsed = parse_module(source).expect("fixture parses");
     let mut compile = EvmCompile::new(parsed.module)
-        .with_opt_level(opt)
+        .with_profile(opt.profile())
         .with_observability(true);
     compile.stamp_all_post_opt_provenance(|func, inst| Some(stamp_string(func, inst)));
     compile.compile().expect("compile succeeds")

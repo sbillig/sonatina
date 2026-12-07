@@ -27,7 +27,7 @@ fn build(source: &str, level: OptLevel) -> Vec<u8> {
 
 fn compile_at(source: &str, level: OptLevel) -> Vec<u8> {
     Compile::new(parse(source), WasmBackend::new())
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap_or_else(|errors| panic!("wasm compilation failed: {errors:?}\n{source}"))
         .into_bytes()
@@ -676,7 +676,12 @@ func public %copy(v0.*@Six, v1.*@Six) {
 }";
     for (opt_level, copies) in [(OptLevel::O2, false), (OptLevel::Os, true)] {
         let bytes = WasmBackend::new()
-            .compile_module(&parse(source), &BackendOptions { opt_level })
+            .compile_module(
+                &parse(source),
+                &BackendOptions {
+                    profile: opt_level.profile(),
+                },
+            )
             .unwrap_or_else(|errors| panic!("{opt_level:?}: {errors:?}"))
             .into_bytes();
         assert_eq!(has_memory_copy(&bytes), copies, "{opt_level:?}");

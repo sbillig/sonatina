@@ -9,10 +9,12 @@ use sonatina_triple::{EvmVersion, OperatingSystem};
 use tracing::debug_span;
 
 use crate::{
+    compile::OptLevel,
     machinst::{
         lower::{FixupUpdate, LoweredFunction, SectionCodeUnit, SectionWorkModule},
         vcode::{SymFixup, VCode, VCodeInst},
     },
+    profile::Profile,
     stackalloc::StackifySearchProfile,
 };
 
@@ -66,11 +68,11 @@ pub enum ImmediateMaterializationMode {
 pub struct EvmBackend {
     pub(crate) isa: Evm,
     pub(crate) stackify_reach_depth: u8,
-    pub(crate) stackify_search_profile: StackifySearchProfile,
     pub(crate) arena_cost_model: ArenaCostModel,
-    pub(crate) late_cleanup_profile: LateCleanupProfile,
+    /// The profile's switches, the late cleanup, the stackify search and the
+    /// immediates; the module schedule has run before the backend.
+    pub(crate) profile: Profile,
     pub(crate) switch_lowering_strategy: SwitchLoweringStrategy,
-    pub(crate) immediate_materialization_mode: ImmediateMaterializationMode,
     pub(crate) capture_stackify_trace: bool,
     pub(crate) record_lowering: bool,
 }
@@ -88,11 +90,13 @@ impl EvmBackend {
         Self {
             isa,
             stackify_reach_depth: 16,
-            stackify_search_profile: StackifySearchProfile::Exact,
             arena_cost_model: ArenaCostModel::default(),
-            late_cleanup_profile: LateCleanupProfile::Off,
+            // Unoptimized, with the exact stackify search.
+            profile: Profile {
+                stackify_search: StackifySearchProfile::Exact,
+                ..OptLevel::O0.profile()
+            },
             switch_lowering_strategy: SwitchLoweringStrategy::Auto,
-            immediate_materialization_mode: ImmediateMaterializationMode::Gas,
             capture_stackify_trace: false,
             record_lowering: false,
         }
@@ -107,18 +111,13 @@ impl EvmBackend {
         self
     }
 
-    pub fn with_late_cleanup_profile(mut self, profile: LateCleanupProfile) -> Self {
-        self.late_cleanup_profile = profile;
+    pub fn with_profile(mut self, profile: Profile) -> Self {
+        self.profile = profile;
         self
     }
 
     pub fn with_switch_lowering_strategy(mut self, strategy: SwitchLoweringStrategy) -> Self {
         self.switch_lowering_strategy = strategy;
-        self
-    }
-
-    pub fn with_stackify_search_profile(mut self, profile: StackifySearchProfile) -> Self {
-        self.stackify_search_profile = profile;
         self
     }
 
@@ -132,23 +131,6 @@ impl EvmBackend {
     /// stacks.
     pub fn with_lowering_record(mut self, enable: bool) -> Self {
         self.record_lowering = enable;
-        self
-    }
-
-    pub fn with_immediate_materialization_mode(
-        mut self,
-        mode: ImmediateMaterializationMode,
-    ) -> Self {
-        self.immediate_materialization_mode = mode;
-        self
-    }
-
-    pub fn with_late_cleanup_optimizations(mut self, enable: bool) -> Self {
-        self.late_cleanup_profile = if enable {
-            LateCleanupProfile::Speed
-        } else {
-            LateCleanupProfile::Off
-        };
         self
     }
 
@@ -375,13 +357,13 @@ impl EvmBackend {
         prepared: &EvmPreparedSection,
         lowered: &mut Vec<(super::FuncRef, LoweredFunction<OpCode>)>,
     ) -> Result<Vec<SectionCodeUnit<OpCode>>, String> {
-        if self.late_cleanup_profile == LateCleanupProfile::Off {
+        if !self.profile.section_merge {
             return Ok(Vec::new());
         }
         let mut section_units = run_late_section_terminal_outline(
             prepared.module(),
             lowered.as_mut_slice(),
-            self.late_cleanup_profile,
+            self.profile.late_cleanup,
         );
         run_exact_private_func_merge(prepared.module(), lowered, &mut section_units);
         Ok(section_units)
