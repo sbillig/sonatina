@@ -18,7 +18,7 @@ pub(crate) const DATA_BASE: usize = 1024;
 
 pub(crate) fn build_with(source: &str, level: OptLevel, backend: WasmBackend) -> Vec<u8> {
     let bytes = Compile::new(parse(source), backend)
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap_or_else(|errors| panic!("wasm compilation failed: {errors:?}\n{source}"))
         .into_bytes();

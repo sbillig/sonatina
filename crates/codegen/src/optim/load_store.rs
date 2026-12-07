@@ -336,22 +336,41 @@ impl ForwardLog<'_> {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct LoadStoreSolver {
     /// What the run removed, if it records.
     facts: Option<LoadStoreFacts>,
+    /// Whether storage and transient storage reads are forwarded.
+    storage_forwarding: bool,
+}
+
+impl Default for LoadStoreSolver {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LoadStoreSolver {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            facts: None,
+            storage_forwarding: true,
+        }
     }
 
     /// A solver that records what it removes if `record`.
     pub(crate) fn recording(record: bool) -> Self {
         Self {
             facts: record.then(LoadStoreFacts::default),
+            ..Self::new()
         }
+    }
+
+    /// Whether the solver forwards storage reads; see
+    /// [`PassOptions::storage_forwarding`](super::PassOptions::storage_forwarding).
+    pub fn with_storage_forwarding(mut self, storage_forwarding: bool) -> Self {
+        self.storage_forwarding = storage_forwarding;
+        self
     }
 
     /// The facts of the run, if it records and removed something.
@@ -464,7 +483,16 @@ impl LoadStoreSolver {
                     if !func.layout.is_inst_inserted(inst) {
                         continue;
                     }
-                    transfer_forward(func, inst, analysis, objects, &mut state, false, None);
+                    transfer_forward(
+                        func,
+                        inst,
+                        analysis,
+                        objects,
+                        &mut state,
+                        false,
+                        self.storage_forwarding,
+                        None,
+                    );
                 }
 
                 if !out_valid[block] || state != out_states[block] {
@@ -501,6 +529,7 @@ impl LoadStoreSolver {
                     objects,
                     &mut state,
                     true,
+                    self.storage_forwarding,
                     log.as_mut(),
                 ) {
                     changed = true;
@@ -794,6 +823,7 @@ fn memory_effects(func: &Function, inst: InstId, objects: &RawObjectAccesses) ->
     effects
 }
 
+#[allow(clippy::too_many_arguments)]
 fn transfer_forward(
     func: &mut Function,
     inst: InstId,
@@ -801,11 +831,12 @@ fn transfer_forward(
     objects: &RawObjectAccesses,
     state: &mut AvailState,
     rewrite: bool,
+    storage_forwarding: bool,
     mut log: Option<&mut ForwardLog>,
 ) -> bool {
     let effects = memory_effects(func, inst, objects);
 
-    if let Some(key) = forwardable_read_key(func, inst, analysis, &effects) {
+    if let Some(key) = forwardable_read_key(func, inst, analysis, &effects, storage_forwarding) {
         if let Some(&known) = state.exact.get(&key)
             && func.dfg.has_value(known)
         {
@@ -1222,22 +1253,29 @@ fn expected_loaded_value_type(key: &TrackedLocKey) -> Type {
     }
 }
 
+/// The location `inst` reads, if it is a read the solver forwards: storage
+/// reads only if `storage_forwarding`.
 fn forwardable_read_key(
     func: &Function,
     inst: InstId,
     analysis: &mut MemoryAccessAnalysis,
     effects: &sonatina_ir::InstEffects,
+    storage_forwarding: bool,
 ) -> Option<TrackedLocKey> {
     let inst_data = func.dfg.inst(inst);
     let is = func.inst_set();
 
-    if <&Mload as InstDowncast>::downcast(is, inst_data).is_none()
-        && <&EvmMloadBytes as InstDowncast>::downcast(is, inst_data).is_none()
-        && <&EvmSload as InstDowncast>::downcast(is, inst_data).is_none()
-        && <&EvmTload as InstDowncast>::downcast(is, inst_data).is_none()
-        && <&EvmCalldataLoad as InstDowncast>::downcast(is, inst_data).is_none()
-        && <&EvmCodeLoad as InstDowncast>::downcast(is, inst_data).is_none()
-    {
+    let storage_read = <&EvmSload as InstDowncast>::downcast(is, inst_data).is_some()
+        || <&EvmTload as InstDowncast>::downcast(is, inst_data).is_some();
+    let forwardable = if storage_read {
+        storage_forwarding
+    } else {
+        <&Mload as InstDowncast>::downcast(is, inst_data).is_some()
+            || <&EvmMloadBytes as InstDowncast>::downcast(is, inst_data).is_some()
+            || <&EvmCalldataLoad as InstDowncast>::downcast(is, inst_data).is_some()
+            || <&EvmCodeLoad as InstDowncast>::downcast(is, inst_data).is_some()
+    };
+    if !forwardable {
         return None;
     }
 
@@ -1521,7 +1559,7 @@ block0:
             .expect("live load should come from an instruction");
         let mut analysis = MemoryAccessAnalysis::new();
         let effects = builder.func.dfg.effects(live_inst);
-        let key = forwardable_read_key(&builder.func, live_inst, &mut analysis, &effects)
+        let key = forwardable_read_key(&builder.func, live_inst, &mut analysis, &effects, true)
             .expect("live load should be forwardable");
 
         let mut state = AvailState::default();
@@ -1533,6 +1571,7 @@ block0:
             &mut analysis,
             &RawObjectAccesses::default(),
             &mut state,
+            true,
             true,
             None,
         ));

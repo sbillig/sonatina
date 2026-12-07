@@ -36,7 +36,7 @@ pub fn compile(source: &str, level: OptLevel) -> Vec<u8> {
     let report = verify_module(&module, &VerifierConfig::for_level(VerificationLevel::Full));
     assert!(!report.has_errors(), "{report}");
     Compile::new(module, CraneliftObjectBackend::new())
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap()
         .as_bytes()

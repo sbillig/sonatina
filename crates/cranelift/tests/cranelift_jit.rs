@@ -466,7 +466,7 @@ block0:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap();
         let function = |name| artifact.function_address(name).unwrap();
@@ -580,7 +580,7 @@ block4:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap();
         let function = |name| artifact.function_address(name).unwrap();
@@ -645,7 +645,7 @@ block0:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap();
         let make: unsafe extern "C" fn(*mut Choice, *mut Choice, *mut Choice, i64) =
@@ -690,7 +690,7 @@ block3:
             parse_verified_native_module(&source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(OptLevel::O0)
+        .with_profile(OptLevel::O0.profile())
         .compile()
         .unwrap();
         let read: unsafe extern "C" fn() -> i64 =
@@ -737,7 +737,8 @@ block3:
     let config = VerifierConfig::for_level(VerificationLevel::Full);
     for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
         let module = parse_verified_native_module(source);
-        let mut compile = Compile::new(module, CraneliftJitBackend::new()).with_opt_level(level);
+        let mut compile =
+            Compile::new(module, CraneliftJitBackend::new()).with_profile(level.profile());
         let report = verify_module(compile.optimize(), &config);
         assert!(!report.has_errors(), "{level:?}: {report}");
         let artifact = compile.compile().unwrap();
@@ -2164,7 +2165,7 @@ block0:
         .compile_module(
             &module,
             &BackendOptions {
-                opt_level: OptLevel::O1,
+                profile: OptLevel::O1.profile(),
             },
         )
         .unwrap();

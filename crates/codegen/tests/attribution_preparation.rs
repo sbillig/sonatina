@@ -70,7 +70,7 @@ fn mandatory_preparation_keeps_exact_stamps_and_marks_unstamped_output_unmapped(
     for opt in [OptLevel::O0, OptLevel::O2, OptLevel::Os] {
         let parsed = parse_module(FIXTURE).expect("fixture parses");
         let mut compile = EvmCompile::new(parsed.module)
-            .with_opt_level(opt)
+            .with_profile(opt.profile())
             .with_observability(true);
 
         let func = compile.optimize().funcs()[0];

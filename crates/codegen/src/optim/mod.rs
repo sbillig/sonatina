@@ -42,7 +42,7 @@ pub(crate) mod steps;
 pub mod switch_formation;
 pub(crate) mod uniform_const_arg;
 
-pub use pipeline::{Pass, Pipeline, Step};
+pub use pipeline::{Pass, PassOptions, Pipeline, Step};
 use sonatina_ir::{
     Function, InstId,
     inst::{

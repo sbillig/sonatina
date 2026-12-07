@@ -63,17 +63,17 @@ impl Backend {
         match self {
             Self::Evm => dump(
                 Compile::new(module, EvmCompiler::default())
-                    .with_opt_level(level)
+                    .with_profile(level.profile())
                     .optimize(),
             ),
             Self::Wasm => dump(
                 Compile::new(module, WasmBackend::new())
-                    .with_opt_level(level)
+                    .with_profile(level.profile())
                     .optimize(),
             ),
             Self::Cranelift => dump(
                 Compile::new(module, CraneliftObjectBackend::new())
-                    .with_opt_level(level)
+                    .with_profile(level.profile())
                     .optimize(),
             ),
         }
@@ -93,7 +93,7 @@ impl Backend {
             })
             .collect();
         let Ok(artifacts) = Compile::new(module, EvmCompiler::default().with_symbol_table(true))
-            .with_opt_level(level)
+            .with_profile(level.profile())
             .compile()
         else {
             return String::new();
@@ -120,7 +120,7 @@ impl Backend {
     fn compile(self, module: Module, level: OptLevel) -> Result<Vec<Vec<u8>>, String> {
         match self {
             Self::Evm => Compile::new(module, EvmCompiler::default())
-                .with_opt_level(level)
+                .with_profile(level.profile())
                 .compile()
                 .map(|artifacts| {
                     artifacts
@@ -131,12 +131,12 @@ impl Backend {
                 })
                 .map_err(|errors| format!("{errors:?}")),
             Self::Wasm => Compile::new(module, WasmBackend::new())
-                .with_opt_level(level)
+                .with_profile(level.profile())
                 .compile()
                 .map(|artifact| vec![artifact.into_bytes()])
                 .map_err(|errors| format!("{errors:?}")),
             Self::Cranelift => Compile::new(module, CraneliftObjectBackend::new())
-                .with_opt_level(level)
+                .with_profile(level.profile())
                 .compile()
                 .map(|artifact| vec![artifact.into_bytes()])
                 .map_err(|errors| format!("{errors:?}")),

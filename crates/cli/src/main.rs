@@ -196,7 +196,7 @@ fn run_build(input: &Path, profile: bool, opt_level: BuildOptLevel) -> i32 {
     if parsed.module.ctx.triple.architecture != Architecture::Evm {
         let object = match measure_stage(&mut stages, "codegen", || {
             Compile::new(parsed.module, CraneliftObjectBackend::new())
-                .with_opt_level(opt_level.codegen())
+                .with_profile(opt_level.codegen().profile())
                 .compile()
         }) {
             Ok(object) => object,
@@ -298,7 +298,7 @@ fn verify_or_report(module: &Module, level: VerificationLevel) -> Result<(), i32
 
 fn compile_artifacts(module: Module, opt_level: BuildOptLevel) -> Result<Vec<ObjectArtifact>, i32> {
     EvmCompile::new(module)
-        .with_opt_level(opt_level.codegen())
+        .with_profile(opt_level.codegen().profile())
         .compile()
         .map_err(|errors| {
             eprintln!("error: object compilation failed:");

@@ -156,6 +156,27 @@ pub enum Pass {
     RebuildUsers,
 }
 
+/// What the function passes may assume and forward, wherever they run: in the
+/// module schedule, the EVM section pipeline and the machine round. The
+/// default is what the optimization levels run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PassOptions {
+    /// The range analysis bounds the return data size below `2**62` bytes,
+    /// as it bounds the other byte lengths the EVM reports.
+    pub return_data_size_bound: bool,
+    /// `load_store` forwards storage and transient storage reads.
+    pub storage_forwarding: bool,
+}
+
+impl Default for PassOptions {
+    fn default() -> Self {
+        Self {
+            return_data_size_bound: true,
+            storage_forwarding: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PassInfo {
     name: &'static str,
@@ -401,7 +422,7 @@ impl Step {
 /// tree) recomputes them from the current IR state. Module pipelines execute
 /// pass-major function rounds so cross-function behavior summaries stay fresh
 /// between passes.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Pipeline {
     steps: Vec<Step>,
     /// Configuration for all [`Step::Inline`] steps in this pipeline.
@@ -801,6 +822,28 @@ impl Pipeline {
         self
     }
 
+    /// The steps, in the order they run.
+    pub fn steps(&self) -> &[Step] {
+        &self.steps
+    }
+
+    /// Whether [`Step::DeadArgElim`] keeps the parameters of functions that
+    /// recursive cycles tail-call.
+    pub fn keep_tail_callee_args(&self) -> bool {
+        self.keep_tail_callee_args
+    }
+
+    /// Keeps the steps `keep_step` accepts and, in their function-pass
+    /// rounds, the passes `keep_pass` accepts.
+    pub fn retain(&mut self, keep_step: impl Fn(&Step) -> bool, keep_pass: impl Fn(Pass) -> bool) {
+        self.steps.retain(keep_step);
+        for step in &mut self.steps {
+            if let Step::FuncPasses(passes) = step {
+                passes.retain(|&pass| keep_pass(pass));
+            }
+        }
+    }
+
     /// Run the full pipeline on a module.
     ///
     /// Steps execute sequentially. [`Step::Inline`] mutates the module
@@ -812,16 +855,31 @@ impl Pipeline {
     /// rounds mark summaries dirty again, while no-op inline rounds keep the
     /// already-analyzed summaries live for later passes.
     pub fn run(&self, module: &mut Module) {
-        self.run_steps(module, None);
+        self.run_with(module, PassOptions::default());
     }
 
-    /// `run`, which records each step, and each pass of a step of function
-    /// passes, in `recorder` as a pass of `ModuleSteps`.
-    pub(crate) fn run_recorded(&self, module: &mut Module, recorder: &mut StepRecorder) {
-        self.run_steps(module, Some(recorder));
+    /// [`Pipeline::run`], with the function passes under `options`.
+    pub fn run_with(&self, module: &mut Module, options: PassOptions) {
+        self.run_steps(module, options, None);
     }
 
-    fn run_steps(&self, module: &mut Module, mut recorder: Option<&mut StepRecorder>) {
+    /// `run_with`, which records each step, and each pass of a step of
+    /// function passes, in `recorder` as a pass of `ModuleSteps`.
+    pub(crate) fn run_recorded(
+        &self,
+        module: &mut Module,
+        options: PassOptions,
+        recorder: &mut StepRecorder,
+    ) {
+        self.run_steps(module, options, Some(recorder));
+    }
+
+    fn run_steps(
+        &self,
+        module: &mut Module,
+        options: PassOptions,
+        mut recorder: Option<&mut StepRecorder>,
+    ) {
         let _run_span = info_span!(
             "sonatina.optim.pipeline.run",
             steps_len = self.steps.len(),
@@ -867,6 +925,7 @@ impl Pipeline {
                         &mut func_behavior_dirty,
                         funcs.as_deref(),
                         recorder.as_deref_mut(),
+                        options,
                     );
                 }
                 Step::DeadArgElim => {
@@ -922,14 +981,15 @@ impl Default for Pipeline {
     }
 }
 
-/// Runs `passes` over `funcs`, or every function of `module`, reporting
-/// their steps on `funcs` to `recorder` if one records.
+/// Runs `passes` under `options` over `funcs`, or every function of
+/// `module`, reporting their steps on `funcs` to `recorder` if one records.
 pub(crate) fn run_function_pass_round(
     module: &Module,
     passes: &[Pass],
     func_behavior_dirty: &mut bool,
     funcs: Option<&[FuncRef]>,
     mut recorder: Option<&mut StepRecorder>,
+    options: PassOptions,
 ) {
     let mut round_facts = RoundFacts::default();
     for &pass in passes {
@@ -944,6 +1004,7 @@ pub(crate) fn run_function_pass_round(
             funcs,
             &mut round_facts,
             recorder.as_deref_mut(),
+            options,
         );
         if result.changed && result.invalidates_func_behavior {
             *func_behavior_dirty = true;
@@ -988,6 +1049,7 @@ fn run_module_pass(
     funcs: Option<&[FuncRef]>,
     round_facts: &mut RoundFacts,
     recorder: Option<&mut StepRecorder>,
+    options: PassOptions,
 ) -> PassResult {
     let _span = debug_span!("sonatina.optim.pipeline.pass_round", pass = pass.as_str()).entered();
     if pass.needs_object_facts() {
@@ -1028,6 +1090,7 @@ fn run_module_pass(
                 .as_ref()
                 .and_then(|proofs| proofs.get(&func_ref)),
             tail_callers.contains(&func_ref),
+            options,
             log,
         )
         .changed
@@ -1090,6 +1153,7 @@ fn run_pass(
     object_effects: Option<&ObjectEffectSummaryMap>,
     arg_invariance: Option<&FunctionArgInvariance>,
     tail_caller: bool,
+    options: PassOptions,
     mut log: Option<&mut StepLog>,
 ) -> PassResult {
     let _span = trace_span!("sonatina.optim.pipeline.pass", pass = pass.as_str()).entered();
@@ -1153,7 +1217,8 @@ fn run_pass(
                 let _span = trace_span!("sonatina.optim.pipeline.load_store.compute_cfg").entered();
                 ctx.cfg.compute(func);
             }
-            let mut solver = LoadStoreSolver::recording(log.is_some());
+            let mut solver = LoadStoreSolver::recording(log.is_some())
+                .with_storage_forwarding(options.storage_forwarding);
             let changed = {
                 let _span = trace_span!("sonatina.optim.pipeline.load_store.solve").entered();
                 solver.run_with_effects(func, &mut ctx.cfg, object_effects)
@@ -1171,7 +1236,9 @@ fn run_pass(
         }
         Pass::KnownBitsSimplify => {
             let _span = trace_span!("sonatina.optim.pipeline.pass.known_bits_simplify").entered();
-            KnownBitsSimplify::new().run_with_steps(func, log.as_deref_mut())
+            KnownBitsSimplify::new()
+                .with_return_data_size_bound(options.return_data_size_bound)
+                .run_with_steps(func, log.as_deref_mut())
         }
         Pass::CheckedArithElim => {
             let _span = trace_span!("sonatina.optim.pipeline.pass.checked_arith_elim").entered();
@@ -1199,7 +1266,9 @@ fn run_pass(
                 {
                     let _span =
                         trace_span!("sonatina.optim.pipeline.checked_arith_elim.solve").entered();
-                    CheckedArithElim::new().run(func, &ctx.cfg, &ctx.domtree, &ctx.lpt)
+                    CheckedArithElim::new()
+                        .with_return_data_size_bound(options.return_data_size_bound)
+                        .run(func, &ctx.cfg, &ctx.domtree, &ctx.lpt)
                 }
             }
         }
@@ -1297,13 +1366,9 @@ fn run_pass(
                 {
                     let _span = trace_span!("sonatina.optim.pipeline.range_branch_simplify.solve")
                         .entered();
-                    let (changed, ranges) = RangeBranchSimplify::new().run_recording(
-                        func,
-                        &ctx.cfg,
-                        &ctx.domtree,
-                        &ctx.lpt,
-                        log.is_some(),
-                    );
+                    let (changed, ranges) = RangeBranchSimplify::new()
+                        .with_return_data_size_bound(options.return_data_size_bound)
+                        .run_recording(func, &ctx.cfg, &ctx.domtree, &ctx.lpt, log.is_some());
                     facts = ranges.map(|ranges| StepFacts {
                         ranges: Some(ranges),
                         ..StepFacts::default()
@@ -1519,6 +1584,84 @@ mod tests {
 
     use crate::object::lowering::{GvnOperand, InlineShape};
 
+    /// Without [`PassOptions::return_data_size_bound`], known bits keeps a
+    /// mask of the return data size that the bound makes redundant.
+    #[test]
+    fn return_data_size_bound_is_a_pass_option() {
+        for return_data_size_bound in [true, false] {
+            let module = parse_module(
+                r#"
+target = "evm-ethereum-osaka"
+
+func public %size() -> i256 {
+    block0:
+        v0.i256 = evm_return_data_size;
+        v1.i256 = and v0 4611686018427387903.i256;
+        return v1;
+}
+"#,
+            )
+            .unwrap()
+            .module;
+            run_function_pass_round(
+                &module,
+                &[Pass::KnownBitsSimplify],
+                &mut true,
+                None,
+                None,
+                PassOptions {
+                    return_data_size_bound,
+                    ..PassOptions::default()
+                },
+            );
+            let func = module.funcs()[0];
+            let text = module.func_store.view(func, |function| {
+                FuncWriter::new(func, function).dump_string()
+            });
+            assert_eq!(text.contains(" and "), !return_data_size_bound, "{text}");
+        }
+    }
+
+    /// Without [`PassOptions::storage_forwarding`], `load_store` keeps a
+    /// storage read that an earlier read of the slot answers.
+    #[test]
+    fn storage_forwarding_is_a_pass_option() {
+        for storage_forwarding in [true, false] {
+            let module = parse_module(
+                r#"
+target = "evm-ethereum-osaka"
+
+func public %twice() -> i256 {
+    block0:
+        v0.i256 = evm_sload 7.i256;
+        v1.i256 = evm_sload 7.i256;
+        v2.i256 = add v0 v1;
+        return v2;
+}
+"#,
+            )
+            .unwrap()
+            .module;
+            run_function_pass_round(
+                &module,
+                &[Pass::LoadStore],
+                &mut true,
+                None,
+                None,
+                PassOptions {
+                    storage_forwarding,
+                    ..PassOptions::default()
+                },
+            );
+            let func = module.funcs()[0];
+            let text = module.func_store.view(func, |function| {
+                FuncWriter::new(func, function).dump_string()
+            });
+            let reads = if storage_forwarding { 1 } else { 2 };
+            assert_eq!(text.matches("evm_sload").count(), reads, "{text}");
+        }
+    }
+
     /// Build a module with a single function: `fn test(i32) -> i32 { arg0 + 1 }`.
     fn build_test_module() -> sonatina_ir::module::Module {
         let mb = test_module_builder();
@@ -1635,6 +1778,7 @@ block0:
                 &mut behavior_dirty,
                 Some(&[helper]),
                 None,
+                PassOptions::default(),
             );
             if change_call {
                 module.func_store.modify(helper, |func| {
@@ -1655,6 +1799,7 @@ block0:
                 &mut behavior_dirty,
                 Some(&[observer]),
                 None,
+                PassOptions::default(),
             );
             assert!(verify_module(&module, &config).is_ok());
             module.func_store.view(observer, |func| {
@@ -3747,6 +3892,7 @@ block2:
             &mut func_behavior_dirty,
             Some(&[selected]),
             None,
+            PassOptions::default(),
         );
 
         module.func_store.view(selected, |func| {
@@ -3819,7 +3965,7 @@ object @O {
             let mut module = parse_module(CALLS).unwrap().module;
             let before = ModuleWriter::new(&module).dump_string();
             let mut recorder = StepRecorder::for_module(&module);
-            pipeline.run_recorded(&mut module, &mut recorder);
+            pipeline.run_recorded(&mut module, PassOptions::default(), &mut recorder);
             let steps = recorder.finish_module();
             let expected: Vec<MachinePassKind> = pipeline
                 .steps
@@ -3852,7 +3998,7 @@ object @O {
     fn recorded_inline_steps_list_their_call() {
         let mut module = parse_module(CALLS).unwrap().module;
         let mut recorder = StepRecorder::for_module(&module);
-        Pipeline::speed().run_recorded(&mut module, &mut recorder);
+        Pipeline::speed().run_recorded(&mut module, PassOptions::default(), &mut recorder);
         let steps = recorder.finish_module();
         let sites: Vec<_> = steps.passes[0]
             .steps

@@ -257,7 +257,7 @@ fn reads_behavior(kind: MachinePassKind) -> bool {
 
 fn compile(source: &str, opt: OptLevel, record: bool) -> Option<Vec<ObjectArtifact>> {
     EvmCompile::new(parse_module(source).expect("fixture parses").module)
-        .with_opt_level(opt)
+        .with_profile(opt.profile())
         .with_lowering_record(record)
         .compile()
         .ok()

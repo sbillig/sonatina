@@ -1,5 +1,8 @@
 use sonatina_codegen::{
-    isa::evm::{EvmBackend, PushWidthPolicy, test_util::prepare_root},
+    isa::evm::{
+        EvmBackend, LateCleanupProfile, PushWidthPolicy,
+        test_util::{late_cleanup_profile, prepare_root},
+    },
     machinst::lower::SectionWorkModule,
     object::{CompileOptions, compile_object},
     optim::inliner::{Inliner, InlinerConfig},
@@ -296,7 +299,7 @@ block0:
     let included = find_func(&module, "included");
     let work = SectionWorkModule::from_roots(&module, entry, &[included], &[]);
     let prepared = evm_backend()
-        .with_late_cleanup_optimizations(true)
+        .with_profile(late_cleanup_profile(LateCleanupProfile::Speed))
         .prepare_section(work)
         .unwrap();
     for function in [entry, included] {
@@ -340,7 +343,7 @@ block0:
     let included = find_func(&module, "included");
     let helper = find_func(&module, "echo");
     let prepared = evm_backend()
-        .with_late_cleanup_optimizations(true)
+        .with_profile(late_cleanup_profile(LateCleanupProfile::Speed))
         .prepare_section(SectionWorkModule::from_roots(
             &module,
             entry,

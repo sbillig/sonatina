@@ -15,6 +15,7 @@ use crate::{
 
 pub struct CheckedArithElim {
     plans: Vec<RewritePlan>,
+    return_data_size_bound: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -37,7 +38,17 @@ struct RewritePlan {
 
 impl CheckedArithElim {
     pub fn new() -> Self {
-        Self { plans: Vec::new() }
+        Self {
+            plans: Vec::new(),
+            return_data_size_bound: true,
+        }
+    }
+
+    /// Whether the range analysis bounds the return data size; see
+    /// [`PassOptions::return_data_size_bound`].
+    pub fn with_return_data_size_bound(mut self, bound: bool) -> Self {
+        self.return_data_size_bound = bound;
+        self
     }
 
     pub fn run(
@@ -53,7 +64,7 @@ impl CheckedArithElim {
 
         self.plans.clear();
 
-        let mut analysis = RangeAnalysis::default();
+        let mut analysis = RangeAnalysis::new(self.return_data_size_bound);
         analysis.compute(func, cfg, dom, lpt);
 
         for block in func.layout.iter_block() {

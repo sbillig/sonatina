@@ -49,7 +49,7 @@ block0:
                     parse_verified_native_module(&source),
                     CraneliftJitBackend::new(),
                 )
-                .with_opt_level(level)
+                .with_profile(level.profile())
                 .compile()
                 .unwrap_or_else(|errors| panic!("{from} -> {to} {level:?}: {errors:?}"));
                 let apply: unsafe extern "C" fn(*const u8, *mut u8) =
@@ -97,7 +97,7 @@ block0:
         let module = parse_verified_native_module(&source);
         let size = module.ctx.size_of(to).unwrap();
         let artifact = Compile::new(module, CraneliftJitBackend::new())
-            .with_opt_level(level)
+            .with_profile(level.profile())
             .compile()
             .unwrap_or_else(|errors| panic!("{op} {from:?} -> {to:?} {level:?}: {errors:?}"));
         let cast: unsafe extern "C" fn(*const u8, *mut u8) =
@@ -153,7 +153,7 @@ block0:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap();
         let low_bit: unsafe extern "C" fn(*const u8) -> u8 =
@@ -277,7 +277,7 @@ block0:
 "#;
     for level in [OptLevel::O0, OptLevel::O2] {
         let artifact = Compile::new(parse_native_module(source), CraneliftJitBackend::new())
-            .with_opt_level(level)
+            .with_profile(level.profile())
             .compile()
             .expect("i128 pointer casts should compile");
         let widen: unsafe extern "C" fn(*const u8, *mut u8) =

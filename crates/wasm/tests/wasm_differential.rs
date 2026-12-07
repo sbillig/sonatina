@@ -517,7 +517,7 @@ fn generated_aggregate_programs_agree_with_the_native_backend() {
                 parse(&native_triple().to_string(), &source),
                 CraneliftJitBackend::new(),
             )
-            .with_opt_level(level);
+            .with_profile(level.profile());
             compile.optimize();
             let native = compile.compile().unwrap_or_else(|errors| {
                 panic!("native, case {case} {level:?}: {errors:?}\n{source}")
@@ -525,7 +525,7 @@ fn generated_aggregate_programs_agree_with_the_native_backend() {
             let f: unsafe extern "C" fn(i32, i64) -> i64 =
                 unsafe { std::mem::transmute(native.function_address("f").unwrap()) };
             let bytes = Compile::new(parse("wasm32-unknown-native", &source), WasmBackend::new())
-                .with_opt_level(level)
+                .with_profile(level.profile())
                 .compile()
                 .unwrap_or_else(|errors| {
                     panic!("wasm, case {case} {level:?}: {errors:?}\n{source}")

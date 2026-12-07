@@ -208,12 +208,12 @@ fn prepare_machine_stackify_analysis(
         &liveness,
         backend.stackify_reach_depth,
     )
-    .with_search_profile(backend.stackify_search_profile)
+    .with_search_profile(backend.profile.stackify_search)
     .with_scratch_slots(barred)
     .with_hot_immediate_caching()
     .with_entry_stack_record(backend.record_lowering);
 
-    if backend.immediate_materialization_mode == ImmediateMaterializationMode::Size {
+    if backend.profile.immediates == ImmediateMaterializationMode::Size {
         builder = builder
             .with_hot_immediate_min_block_uses(HOT_IMMEDIATE_SIZE_MIN_BLOCK_USES)
             .with_hot_immediate_min_materialization_bytes(

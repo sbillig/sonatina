@@ -8,9 +8,9 @@ use crate::{
     range_analysis::{RangeAnalysis, RangeEnv, condition_truth_in_env},
 };
 
-#[derive(Default)]
 pub struct RangeBranchSimplify {
     plans: Vec<RewritePlan>,
+    return_data_size_bound: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -20,9 +20,25 @@ struct RewritePlan {
     keep_mask: [bool; 2],
 }
 
+impl Default for RangeBranchSimplify {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RangeBranchSimplify {
     pub fn new() -> Self {
-        Self { plans: Vec::new() }
+        Self {
+            plans: Vec::new(),
+            return_data_size_bound: true,
+        }
+    }
+
+    /// Whether the range analysis bounds the return data size; see
+    /// [`PassOptions::return_data_size_bound`].
+    pub fn with_return_data_size_bound(mut self, bound: bool) -> Self {
+        self.return_data_size_bound = bound;
+        self
     }
 
     pub fn run(
@@ -51,7 +67,7 @@ impl RangeBranchSimplify {
 
         self.plans.clear();
 
-        let mut analysis = RangeAnalysis::default();
+        let mut analysis = RangeAnalysis::new(self.return_data_size_bound);
         analysis.compute(func, cfg, dom, lpt);
 
         let blocks: Vec<_> = func.layout.iter_block().collect();

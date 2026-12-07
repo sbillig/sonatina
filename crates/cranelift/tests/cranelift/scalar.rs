@@ -51,7 +51,7 @@ block0:
         let module = parse_verified_native_module(&source);
         let size = module.ctx.size_of(result_ty).unwrap();
         let artifact = Compile::new(module, CraneliftJitBackend::new())
-            .with_opt_level(level)
+            .with_profile(level.profile())
             .compile()
             .unwrap_or_else(|errors| panic!("{op} {ty_name} {level:?}: {errors:?}"));
         let apply: unsafe extern "C" fn(*const u8, *const u8, *mut u8) -> u8 =
@@ -235,7 +235,7 @@ block3:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap();
         let apply: unsafe extern "C" fn(*const u8, *const u8, *mut u8) -> u8 =
@@ -346,7 +346,7 @@ block0:
                     parse_verified_native_module(&source),
                     CraneliftJitBackend::new(),
                 )
-                .with_opt_level(level)
+                .with_profile(level.profile())
                 .compile()
                 .unwrap_or_else(|errors| panic!("{op} {count} {level:?}: {errors:?}"));
                 let apply: unsafe extern "C" fn(*const i128, *mut i128) =
@@ -422,7 +422,7 @@ block0:
                 parse_verified_native_module(&source),
                 CraneliftJitBackend::new(),
             )
-            .with_opt_level(level)
+            .with_profile(level.profile())
             .compile()
             .unwrap_or_else(|errors| panic!("{source} {level:?}: {errors:?}"));
             let apply: unsafe extern "C" fn(*const u128, *const u128, *mut u128) -> u8 =
@@ -483,7 +483,7 @@ block0:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap_or_else(|errors| panic!("{level:?}: {errors:?}"));
         let apply: unsafe extern "C" fn(*const u64, *const u64, *const i128, *mut [u64; 9]) =
@@ -585,7 +585,7 @@ block0:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap_or_else(|errors| panic!("{level:?}: {errors:?}"));
         let apply: unsafe extern "C" fn(*const [u64; 3], *const [u64; 3], *mut [u64; 10]) =
@@ -680,7 +680,7 @@ block0:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap_or_else(|errors| panic!("{level:?}: {errors:?}"));
         let apply: unsafe extern "C" fn(*const [u64; 3], *mut [u64; 6]) =
@@ -732,7 +732,7 @@ block0:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap_or_else(|errors| panic!("{level:?}: {errors:?}"));
         let shifts: unsafe extern "C" fn(i64, i64) -> i64 =
@@ -891,7 +891,7 @@ block0:
         );
         let module = parse_verified_native_module(&source);
         let artifact = Compile::new(module, CraneliftJitBackend::new())
-            .with_opt_level(level)
+            .with_profile(level.profile())
             .compile()
             .expect("zero-divisor test should compile");
         let divide: unsafe extern "C" fn(*const u8, *const u8, *mut u8) =
@@ -990,7 +990,7 @@ block2:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap();
         let address = artifact.function_address("is_null").unwrap();
@@ -1031,7 +1031,7 @@ block0:
                 parse_verified_native_module(&source),
                 CraneliftJitBackend::new(),
             )
-            .with_opt_level(level)
+            .with_profile(level.profile())
             .compile()
             .unwrap_or_else(|errors| panic!("{ty} {level:?}: {errors:?}"));
             let matches: unsafe extern "C" fn() -> u8 =
@@ -1061,7 +1061,7 @@ block0:
                 parse_verified_native_module(&source),
                 CraneliftJitBackend::new(),
             )
-            .with_opt_level(level)
+            .with_profile(level.profile())
             .compile()
             .unwrap_or_else(|errors| panic!("{ty} {level:?}: {errors:?}"));
             let choose: unsafe extern "C" fn(u8, *const u8, *const u8, *mut u8) =

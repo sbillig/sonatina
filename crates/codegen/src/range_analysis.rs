@@ -36,13 +36,16 @@ const LOOP_WIDEN_CAP: u8 = 4;
 /// such as `i < n` for a counter `i`.
 const NARROWING_SWEEPS: usize = 2;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct RangeAnalysis {
     entry_envs: SecondaryMap<BlockId, RangeEnv>,
     exit_envs: SecondaryMap<BlockId, RangeEnv>,
     reachable: SecondaryMap<BlockId, bool>,
     initialized: SecondaryMap<BlockId, bool>,
     guarded_subs: FxHashSet<InstId>,
+    /// Whether the return data size is below `2**62`, as every other byte
+    /// length the EVM reports is.
+    return_data_size_bound: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +79,19 @@ pub struct LowBits {
 }
 
 impl RangeAnalysis {
+    /// An analysis that bounds the return data size if
+    /// `return_data_size_bound`.
+    pub fn new(return_data_size_bound: bool) -> Self {
+        Self {
+            entry_envs: SecondaryMap::default(),
+            exit_envs: SecondaryMap::default(),
+            reachable: SecondaryMap::default(),
+            initialized: SecondaryMap::default(),
+            guarded_subs: FxHashSet::default(),
+            return_data_size_bound,
+        }
+    }
+
     pub fn compute(
         &mut self,
         func: &Function,
@@ -148,8 +164,7 @@ impl RangeAnalysis {
             self.reachable[block] = true;
             self.initialized[block] = true;
 
-            let mut new_exit =
-                simulate_block_from_entry(func, block, &new_entry, &self.guarded_subs);
+            let mut new_exit = self.simulate_block_from_entry(func, block, &new_entry);
             new_exit.retain(|value, _| keep_exit[block].contains(*value));
             let exit_changed = new_exit != self.exit_envs[block];
             if exit_changed {
@@ -188,8 +203,7 @@ impl RangeAnalysis {
                 if new_entry == self.entry_envs[block] {
                     continue;
                 }
-                let mut new_exit =
-                    simulate_block_from_entry(func, block, &new_entry, &self.guarded_subs);
+                let mut new_exit = self.simulate_block_from_entry(func, block, &new_entry);
                 new_exit.retain(|value, _| keep_exit[block].contains(*value));
                 self.exit_envs[block] = new_exit;
                 self.entry_envs[block] = new_entry;
@@ -263,7 +277,28 @@ impl RangeAnalysis {
     }
 
     pub(crate) fn transfer_inst(&self, func: &Function, env: &mut RangeEnv, inst: InstId) {
-        transfer_inst(func, env, inst, &self.guarded_subs);
+        transfer_inst(
+            func,
+            env,
+            inst,
+            &self.guarded_subs,
+            self.return_data_size_bound,
+        );
+    }
+
+    fn simulate_block_from_entry(
+        &self,
+        func: &Function,
+        block: BlockId,
+        entry: &RangeEnv,
+    ) -> RangeEnv {
+        let mut env = entry.clone();
+        for inst in func.layout.iter_inst(block) {
+            if !func.dfg.is_phi(inst) {
+                self.transfer_inst(func, &mut env, inst);
+            }
+        }
+        env
     }
 }
 
@@ -581,27 +616,12 @@ pub(crate) fn exact_immediate(
     None
 }
 
-fn simulate_block_from_entry(
-    func: &Function,
-    block: BlockId,
-    entry: &RangeEnv,
-    guarded_subs: &FxHashSet<InstId>,
-) -> RangeEnv {
-    let mut env = entry.clone();
-    for inst in func.layout.iter_inst(block) {
-        if func.dfg.is_phi(inst) {
-            continue;
-        }
-        transfer_inst(func, &mut env, inst, guarded_subs);
-    }
-    env
-}
-
 fn transfer_inst(
     func: &Function,
     env: &mut RangeEnv,
     inst: InstId,
     guarded_subs: &FxHashSet<InstId>,
+    return_data_size_bound: bool,
 ) {
     let kind = func.dfg.inst(inst).kind();
     match kind {
@@ -634,7 +654,9 @@ fn transfer_inst(
             set_env_fact(func, env, result, fact);
         }
         _ => {
-            match evm_mload_bytes_fact(func, env, inst).or_else(|| evm_byte_len_fact(func, inst)) {
+            match evm_mload_bytes_fact(func, env, inst)
+                .or_else(|| evm_byte_len_fact(func, inst, return_data_size_bound))
+            {
                 Some((result, fact)) => set_env_fact(func, env, result, fact),
                 None => clear_inst_results(func, env, inst),
             }
@@ -670,11 +692,17 @@ fn evm_mload_bytes_fact(
 /// quadratic gas, which keeps memory below `2**42` bytes, and message-call
 /// data and return data come from memory or from a precompile's input.
 /// EIP-170 and EIP-3860 cap code. A result type too narrow for the bound
-/// keeps only what fits it.
-fn evm_byte_len_fact(func: &Function, inst: InstId) -> Option<(ValueId, RangeFact)> {
+/// keeps only what fits it. The return data size has the bound only if
+/// `return_data_size_bound`.
+fn evm_byte_len_fact(
+    func: &Function,
+    inst: InstId,
+    return_data_size_bound: bool,
+) -> Option<(ValueId, RangeFact)> {
     let (set, data) = (func.inst_set(), func.dfg.inst(inst));
     let is_byte_len = <&EvmCalldataSize as InstDowncast>::downcast(set, data).is_some()
-        || <&EvmReturnDataSize as InstDowncast>::downcast(set, data).is_some()
+        || (return_data_size_bound
+            && <&EvmReturnDataSize as InstDowncast>::downcast(set, data).is_some())
         || <&EvmCodeSize as InstDowncast>::downcast(set, data).is_some()
         || <&EvmExtCodeSize as InstDowncast>::downcast(set, data).is_some()
         || <&EvmMsize as InstDowncast>::downcast(set, data).is_some();
@@ -3696,7 +3724,7 @@ func public %f(v0.i256, v1.i256) -> i256 {
         domtree.compute(&cfg);
         let mut lpt = LoopTree::new();
         lpt.compute(&cfg, &domtree);
-        let mut analysis = RangeAnalysis::default();
+        let mut analysis = RangeAnalysis::new(true);
         analysis.compute(func, &cfg, &domtree, &lpt);
         analysis
     }

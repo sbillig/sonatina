@@ -1,11 +1,11 @@
 use sonatina_ir::Module;
 
-use crate::{compile::OptLevel, optim::Pipeline};
+use crate::{optim::Pipeline, profile::Profile};
 
 /// Options shared by the optimization pipeline and target backend.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct BackendOptions {
-    pub opt_level: OptLevel,
+    pub profile: Profile,
 }
 
 /// A compilation backend that transforms optimized Sonatina IR into a

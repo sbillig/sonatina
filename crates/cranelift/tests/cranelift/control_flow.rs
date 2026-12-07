@@ -35,7 +35,7 @@ block2:
                     parse_verified_native_module(&source),
                     CraneliftJitBackend::new(),
                 )
-                .with_opt_level(level)
+                .with_profile(level.profile())
                 .compile()
                 .unwrap();
                 let iterate: unsafe extern "C" fn(*const u8, *const u8, i64, *mut u8) =
@@ -101,7 +101,7 @@ block2:
 "#;
     for level in [OptLevel::O0, OptLevel::O2] {
         let artifact = Compile::new(parse_native_module(source), CraneliftJitBackend::new())
-            .with_opt_level(level)
+            .with_profile(level.profile())
             .compile()
             .expect("i256 loop should compile");
         let previous: unsafe extern "C" fn(*const u8, i64, *mut u8) =
@@ -151,7 +151,7 @@ block2:
         );
         for level in [OptLevel::O0, OptLevel::O2] {
             let artifact = Compile::new(parse_native_module(&source), CraneliftJitBackend::new())
-                .with_opt_level(level)
+                .with_profile(level.profile())
                 .compile()
                 .expect("wide phi swap should compile");
             let swap: unsafe extern "C" fn(*const u8, *const u8, *mut u8, i64) =
@@ -207,7 +207,7 @@ block0:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap();
         let run: unsafe extern "C" fn(*mut u8, *mut i64, *mut u8) =
@@ -261,7 +261,7 @@ block2:
                 parse_verified_native_module(&source),
                 CraneliftJitBackend::new(),
             )
-            .with_opt_level(level)
+            .with_profile(level.profile())
             .compile()
             .unwrap();
             let rotate: unsafe extern "C" fn(*const u8, *const u8, *const u8, i64, *mut u8) =
@@ -319,7 +319,7 @@ block2:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap();
         let rotate: unsafe extern "C" fn(*const i64, *const i64, i64, *mut i64, *mut i64) =
@@ -391,7 +391,7 @@ block6:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap();
         let select: unsafe extern "C" fn(*const i64, i64, i64, *mut i64) =
@@ -480,7 +480,7 @@ block0:
             parse_verified_native_module(&source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap_or_else(|errors| panic!("{source}\n{errors:?}"));
         let select: unsafe extern "C" fn(*const u8, i64) -> i64 =
@@ -678,7 +678,7 @@ block25:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap_or_else(|errors| panic!("{level:?}: {errors:?}"));
         let run: unsafe extern "C" fn(i16) -> i64 =
@@ -735,7 +735,7 @@ block9:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap_or_else(|errors| panic!("{level:?}: {errors:?}"));
         let run: unsafe extern "C" fn(i16) -> i64 =
@@ -781,7 +781,7 @@ block2:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap();
         let is_space: unsafe extern "C" fn(u8) -> i64 =
@@ -845,7 +845,7 @@ block2:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap();
         let is_wide: unsafe extern "C" fn(*const u128) -> i64 =
@@ -899,7 +899,7 @@ block2:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap();
         let outside: unsafe extern "C" fn(u64, u64, u64) -> i8 =
@@ -960,7 +960,7 @@ block5:
             parse_verified_native_module(source),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .unwrap_or_else(|errors| panic!("{level:?}: {errors:?}"));
         let choose: unsafe extern "C" fn(

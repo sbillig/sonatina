@@ -416,7 +416,7 @@ fn the_optimizer_does_not_change_results() {
     let reference = unoptimized.func("mix");
     for level in [OptLevel::O1, OptLevel::O2, OptLevel::Os] {
         let bytes = Compile::new(parse(&source), WasmBackend::new())
-            .with_opt_level(level)
+            .with_profile(level.profile())
             .compile()
             .expect("optimized compilation succeeds")
             .into_bytes();

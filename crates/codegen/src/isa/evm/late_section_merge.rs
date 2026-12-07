@@ -351,10 +351,6 @@ fn run_parameterized_terminal_payload_outline(
     section_units: &mut Vec<SectionCodeUnit<OpCode>>,
     next_helper_id: &mut u32,
 ) {
-    if profile == LateCleanupProfile::Off {
-        return;
-    }
-
     while let Some(mut candidate) =
         select_best_parameterized_payload_group(lowered, section_units, profile)
     {

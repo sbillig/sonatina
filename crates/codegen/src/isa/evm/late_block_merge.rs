@@ -82,10 +82,6 @@ pub(super) fn run_late_block_merge(
     entry_block: BlockId,
     profile: LateCleanupProfile,
 ) -> bool {
-    if profile == LateCleanupProfile::Off {
-        return false;
-    }
-
     let mut changed = run_exact_block_dedup(vcode, block_order, entry_block);
     if profile == LateCleanupProfile::Size {
         changed |= run_common_tail_merge(vcode, block_order, entry_block);

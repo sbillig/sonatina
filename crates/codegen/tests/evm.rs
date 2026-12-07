@@ -18,11 +18,11 @@ use revm::{
 };
 
 use sonatina_codegen::{
-    Compile,
+    Compile, Profile,
     compile::{EvmCompiler, OptLevel},
     isa::evm::{
-        EvmBackend, ImmediateMaterializationMode, LateCleanupProfile, PushWidthPolicy,
-        opcode::OpCode,
+        EvmBackend, LateCleanupProfile, PushWidthPolicy, opcode::OpCode,
+        test_util::late_cleanup_profile,
     },
     machinst::{
         lower::{LoweredFunction, SectionCodeUnit, SectionWorkModule},
@@ -199,7 +199,8 @@ fn object_alias_execution_matrix_at_all_optimization_levels() {
             let module = parse_sona(&source).module;
             let report = verify_module(&module, &config);
             assert!(report.is_ok(), "{report}");
-            let mut compiler = Compile::new(module, EvmCompiler::default()).with_opt_level(level);
+            let mut compiler =
+                Compile::new(module, EvmCompiler::default()).with_profile(level.profile());
             let module = compiler.optimize();
             let report = verify_module(module, &config);
             assert!(report.is_ok(), "{level:?}: {report}");
@@ -273,8 +274,8 @@ fn fresh_aggregate_routes_run_and_fold_at_all_levels() {
         alias_execution::FRESH_SOURCE
     );
     for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::Os] {
-        let mut compiler =
-            Compile::new(parse_sona(&source).module, EvmCompiler::default()).with_opt_level(level);
+        let mut compiler = Compile::new(parse_sona(&source).module, EvmCompiler::default())
+            .with_profile(level.profile());
         let module = compiler.optimize();
         fold_fresh_aggregates(module);
         for func in module.funcs() {
@@ -317,7 +318,8 @@ fn assert_i64_cases(body: &str, cases: &[(&str, i64)]) {
         let module = parse_sona(&source).module;
         let report = verify_module(&module, &config);
         assert!(report.is_ok(), "{report}");
-        let mut compiler = Compile::new(module, EvmCompiler::default()).with_opt_level(level);
+        let mut compiler =
+            Compile::new(module, EvmCompiler::default()).with_profile(level.profile());
         let report = verify_module(compiler.optimize(), &config);
         assert!(report.is_ok(), "{level:?}: {report}");
         let artifacts = compiler
@@ -424,8 +426,10 @@ object @Contract {{ section runtime {{ entry %entry; }} }}
         StackifySearchProfile::GreedyWide,
         StackifySearchProfile::Exact,
     ] {
-        let backend = EvmBackend::new(Evm::new(parsed.module.ctx.triple))
-            .with_stackify_search_profile(profile);
+        let backend = EvmBackend::new(Evm::new(parsed.module.ctx.triple)).with_profile(Profile {
+            stackify_search: profile,
+            ..OptLevel::O0.profile()
+        });
         let artifact = compile_object(
             &parsed.module,
             &backend,
@@ -496,7 +500,8 @@ object @Contract {
     for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::Os] {
         let module = parse_sona(source).module;
         verify_module_or_panic(&module, &config);
-        let mut compiler = Compile::new(module, EvmCompiler::default()).with_opt_level(level);
+        let mut compiler =
+            Compile::new(module, EvmCompiler::default()).with_profile(level.profile());
         verify_module_or_panic(compiler.optimize(), &config);
         let artifacts = compiler.compile().expect("code loads should compile");
         let runtime = artifacts[0]
@@ -553,7 +558,8 @@ object @Contract { section runtime { entry %entry; } }
         for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::Os] {
             let module = parse_sona(source).module;
             verify_module_or_panic(&module, &config);
-            let mut compiler = Compile::new(module, EvmCompiler::default()).with_opt_level(level);
+            let mut compiler =
+                Compile::new(module, EvmCompiler::default()).with_profile(level.profile());
             verify_module_or_panic(compiler.optimize(), &config);
             let artifacts = compiler.compile().expect("dynamic buffer should compile");
             let runtime = artifacts[0]
@@ -597,7 +603,8 @@ fn private_scalar_loop_hash_preserves_data_at_all_optimization_levels() {
     for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::Os] {
         let module = parse_sona(source).module;
         verify_module_or_panic(&module, &config);
-        let mut compiler = Compile::new(module, EvmCompiler::default()).with_opt_level(level);
+        let mut compiler =
+            Compile::new(module, EvmCompiler::default()).with_profile(level.profile());
         verify_module_or_panic(compiler.optimize(), &config);
         let artifacts = compiler.compile().expect("scalar loop should compile");
         let runtime = artifacts[0]
@@ -752,7 +759,8 @@ fn loaded_argument_return_preserves_local_lifetime() {
             eprintln!("loaded return: {case}, {level:?}");
             let module = parse_sona(source).module;
             verify_module_or_panic(&module, &config);
-            let mut compiler = Compile::new(module, EvmCompiler::default()).with_opt_level(level);
+            let mut compiler =
+                Compile::new(module, EvmCompiler::default()).with_profile(level.profile());
             verify_module_or_panic(compiler.optimize(), &config);
             let artifacts = compiler.compile().expect("loaded return program compiles");
             let runtime = artifacts[0]
@@ -854,7 +862,8 @@ object @Contract { section runtime { entry %entry; } }
     for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::Os] {
         let module = parse_sona(source).module;
         verify_module_or_panic(&module, &config);
-        let mut compiler = Compile::new(module, EvmCompiler::default()).with_opt_level(level);
+        let mut compiler =
+            Compile::new(module, EvmCompiler::default()).with_profile(level.profile());
         verify_module_or_panic(compiler.optimize(), &config);
         let artifacts = compiler.compile().expect("heap-return program compiles");
         let runtime = artifacts[0]
@@ -1101,7 +1110,7 @@ object @Contract {{ section runtime {{ entry %entry; }} }}
             ] {
                 let parsed = parse_sona(&source);
                 let backend = EvmBackend::new(Evm::new(parsed.module.ctx.triple))
-                    .with_late_cleanup_profile(profile);
+                    .with_profile(late_cleanup_profile(profile));
                 let entry = *parsed.debug.func_order.last().unwrap();
                 let prepared = backend
                     .prepare_section(SectionWorkModule::from_roots(
@@ -1213,7 +1222,7 @@ object @Contract {{ section runtime {{ entry %entry; }} }}
         ] {
             let parsed = parse_sona(&source);
             let backend = EvmBackend::new(Evm::new(parsed.module.ctx.triple))
-                .with_late_cleanup_profile(profile);
+                .with_profile(late_cleanup_profile(profile));
             let artifact = compile_object(
                 &parsed.module,
                 &backend,
@@ -1335,7 +1344,7 @@ object @Contract {{ section runtime {{ entry %entry; }} }}
         ] {
             let parsed = parse_sona(&source);
             let backend = EvmBackend::new(Evm::new(parsed.module.ctx.triple))
-                .with_late_cleanup_profile(profile);
+                .with_profile(late_cleanup_profile(profile));
             let artifact = compile_object(
                 &parsed.module,
                 &backend,
@@ -1443,7 +1452,8 @@ object @Contract { section runtime { entry %entry; } }
                 module.ctx.set_inline_hint(func, InlineHint::Never);
             }
         }
-        let mut compiler = Compile::new(module, EvmCompiler::default()).with_opt_level(level);
+        let mut compiler =
+            Compile::new(module, EvmCompiler::default()).with_profile(level.profile());
         verify_module_or_panic(compiler.optimize(), &config);
         let artifacts = compiler
             .compile()
@@ -1527,7 +1537,8 @@ object @Contract { section runtime { entry %entry; } }
             .find(|&func| module.ctx.func_sig(func, |sig| sig.name() == "subtract"))
             .unwrap();
         module.ctx.set_inline_hint(subtract, InlineHint::Never);
-        let mut compiler = Compile::new(module, EvmCompiler::default()).with_opt_level(level);
+        let mut compiler =
+            Compile::new(module, EvmCompiler::default()).with_profile(level.profile());
         verify_module_or_panic(compiler.optimize(), &config);
         let artifacts = compiler
             .compile()
@@ -1586,7 +1597,8 @@ object @Contract { section runtime { entry %entry; } }
     for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::Os] {
         let module = parse_sona(source).module;
         verify_module_or_panic(&module, &config);
-        let mut compiler = Compile::new(module, EvmCompiler::default()).with_opt_level(level);
+        let mut compiler =
+            Compile::new(module, EvmCompiler::default()).with_profile(level.profile());
         verify_module_or_panic(compiler.optimize(), &config);
         let artifacts = compiler.compile().expect("empty copies should compile");
         let runtime = artifacts[0]
@@ -1659,7 +1671,7 @@ object @Contract { section runtime { entry %entry; } }
             .find(|&func| module.ctx.func_sig(func, |sig| sig.name() == "read"))
             .unwrap();
         module.ctx.set_inline_hint(read, InlineHint::Never);
-        let compiler = Compile::new(module, EvmCompiler::default()).with_opt_level(level);
+        let compiler = Compile::new(module, EvmCompiler::default()).with_profile(level.profile());
         let artifacts = compiler.compile().expect("terminal buffers should compile");
         let runtime = artifacts[0]
             .sections
@@ -1749,7 +1761,8 @@ fn assert_const_data_cases(functions: &str, cases: &[(&str, bool, [u64; 2])]) {
     for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
         let module = parse_sona(&source).module;
         verify_module_or_panic(&module, &config);
-        let mut compiler = Compile::new(module, EvmCompiler::default()).with_opt_level(level);
+        let mut compiler =
+            Compile::new(module, EvmCompiler::default()).with_profile(level.profile());
         verify_module_or_panic(compiler.optimize(), &config);
         let artifacts = compiler.compile().expect("const data cases should compile");
         let runtime = artifacts[0]
@@ -1827,12 +1840,13 @@ object @Contract {{
             if optimized {
                 Pipeline::speed().run(&mut parsed.module);
             }
-            let backend = EvmBackend::new(Evm::new(parsed.module.ctx.triple))
-                .with_late_cleanup_profile(if optimized {
+            let backend = EvmBackend::new(Evm::new(parsed.module.ctx.triple)).with_profile(
+                late_cleanup_profile(if optimized {
                     LateCleanupProfile::Speed
                 } else {
                     LateCleanupProfile::Off
-                });
+                }),
+            );
             let artifact = compile_object(
                 &parsed.module,
                 &backend,
@@ -1913,12 +1927,13 @@ object @Contract {{
             if optimized {
                 Pipeline::speed().run(&mut parsed.module);
             }
-            let backend = EvmBackend::new(Evm::new(parsed.module.ctx.triple))
-                .with_late_cleanup_profile(if optimized {
+            let backend = EvmBackend::new(Evm::new(parsed.module.ctx.triple)).with_profile(
+                late_cleanup_profile(if optimized {
                     LateCleanupProfile::Speed
                 } else {
                     LateCleanupProfile::Off
-                });
+                }),
+            );
             let artifact = compile_object(
                 &parsed.module,
                 &backend,
@@ -1999,12 +2014,13 @@ object @Contract {{
             if optimized {
                 Pipeline::speed().run(&mut parsed.module);
             }
-            let backend = EvmBackend::new(Evm::new(parsed.module.ctx.triple))
-                .with_late_cleanup_profile(if optimized {
+            let backend = EvmBackend::new(Evm::new(parsed.module.ctx.triple)).with_profile(
+                late_cleanup_profile(if optimized {
                     LateCleanupProfile::Speed
                 } else {
                     LateCleanupProfile::Off
-                });
+                }),
+            );
             let artifact = compile_object(
                 &parsed.module,
                 &backend,
@@ -2101,12 +2117,13 @@ object @Contract {{
             if optimized {
                 Pipeline::speed().run(&mut parsed.module);
             }
-            let backend = EvmBackend::new(Evm::new(parsed.module.ctx.triple))
-                .with_late_cleanup_profile(if optimized {
+            let backend = EvmBackend::new(Evm::new(parsed.module.ctx.triple)).with_profile(
+                late_cleanup_profile(if optimized {
                     LateCleanupProfile::Speed
                 } else {
                     LateCleanupProfile::Off
-                });
+                }),
+            );
             let artifact = compile_object(
                 &parsed.module,
                 &backend,
@@ -2166,29 +2183,21 @@ fn prune_unreachable_funcs_for_optimized_evm_snapshots(
     }
 }
 
-/// The Osaka backend with the profiles of `opt_pipeline`.
+/// The Osaka backend with the profile of `opt_pipeline`.
 fn evm_test_backend(opt_pipeline: EvmOptPipeline, stackify_reach_depth: u8) -> EvmBackend {
+    let level = match opt_pipeline {
+        EvmOptPipeline::O0 => OptLevel::O0,
+        EvmOptPipeline::O1 => OptLevel::O1,
+        EvmOptPipeline::Os => OptLevel::Os,
+        EvmOptPipeline::O2 => OptLevel::O2,
+    };
     EvmBackend::new(Evm::new(sonatina_triple::TargetTriple {
         architecture: Architecture::Evm,
         vendor: Vendor::Ethereum,
         operating_system: OperatingSystem::Evm(sonatina_triple::EvmVersion::Osaka),
     }))
     .with_stackify_reach_depth(stackify_reach_depth)
-    .with_late_cleanup_profile(match opt_pipeline {
-        EvmOptPipeline::O0 => LateCleanupProfile::Off,
-        EvmOptPipeline::O1 | EvmOptPipeline::O2 => LateCleanupProfile::Speed,
-        EvmOptPipeline::Os => LateCleanupProfile::Size,
-    })
-    .with_stackify_search_profile(match opt_pipeline {
-        EvmOptPipeline::O0 => StackifySearchProfile::Fast,
-        EvmOptPipeline::O1 => StackifySearchProfile::GreedyWide,
-        EvmOptPipeline::Os | EvmOptPipeline::O2 => StackifySearchProfile::Exact,
-    })
-    .with_immediate_materialization_mode(match opt_pipeline {
-        EvmOptPipeline::Os => ImmediateMaterializationMode::Size,
-        EvmOptPipeline::O2 => ImmediateMaterializationMode::Balanced,
-        EvmOptPipeline::O0 | EvmOptPipeline::O1 => ImmediateMaterializationMode::Gas,
-    })
+    .with_profile(level.profile())
 }
 
 #[dir_test(
@@ -2644,8 +2653,8 @@ impl EvmHarness {
     /// the IR optimization pipeline.
     fn runtime_with_profile(source: &str, profile: LateCleanupProfile) -> Self {
         let parsed = parse_sona(source);
-        let backend =
-            EvmBackend::new(Evm::new(parsed.module.ctx.triple)).with_late_cleanup_profile(profile);
+        let backend = EvmBackend::new(Evm::new(parsed.module.ctx.triple))
+            .with_profile(late_cleanup_profile(profile));
         let artifact = compile_object(
             &parsed.module,
             &backend,
@@ -3026,7 +3035,8 @@ object @Contract { section runtime { entry %entry; } }
         verify_module_or_panic(&module, &config);
         assert_eq!(ObjectArgPromotion::default().run(&module).promoted_args, 1);
         verify_module_or_panic(&module, &config);
-        let mut compiler = Compile::new(module, EvmCompiler::default()).with_opt_level(level);
+        let mut compiler =
+            Compile::new(module, EvmCompiler::default()).with_profile(level.profile());
         verify_module_or_panic(compiler.optimize(), &config);
         let artifacts = compiler.compile().expect("aggregate fields should compile");
         let runtime = artifacts[0]
@@ -3104,7 +3114,8 @@ object @Contract { section runtime { entry %entry; } }
         verify_module_or_panic(&module, &config);
         assert_eq!(ObjectArgPromotion::default().run(&module).promoted_args, 1);
         verify_module_or_panic(&module, &config);
-        let mut compiler = Compile::new(module, EvmCompiler::default()).with_opt_level(level);
+        let mut compiler =
+            Compile::new(module, EvmCompiler::default()).with_profile(level.profile());
         verify_module_or_panic(compiler.optimize(), &config);
         let artifacts = compiler.compile().expect("view fields should compile");
         let runtime = artifacts[0]
@@ -3206,7 +3217,7 @@ object @Contract { section runtime { entry %entry; } }
                 let module = parse_sona(&source).module;
                 verify_module_or_panic(&module, &config);
                 let mut compiler =
-                    Compile::new(module, EvmCompiler::default()).with_opt_level(level);
+                    Compile::new(module, EvmCompiler::default()).with_profile(level.profile());
                 verify_module_or_panic(compiler.optimize(), &config);
                 let artifacts = compiler.compile().expect("entry loop should compile");
                 let runtime = artifacts[0]
@@ -3391,7 +3402,8 @@ object @Contract { section runtime { entry %entry; } }
             verify_module_or_panic(&module, &config);
             ObjectArgPromotion::default().run(&module);
             verify_module_or_panic(&module, &config);
-            let mut compiler = Compile::new(module, EvmCompiler::default()).with_opt_level(level);
+            let mut compiler =
+                Compile::new(module, EvmCompiler::default()).with_profile(level.profile());
             verify_module_or_panic(compiler.optimize(), &config);
             let artifacts = compiler.compile().expect("loop reads should compile");
             let runtime = artifacts[0]
@@ -3480,7 +3492,8 @@ object @Contract { section runtime { entry %entry; } }
             verify_module_or_panic(&module, &config);
             assert_eq!(ObjectArgPromotion::default().run(&module).promoted_args, 1);
             verify_module_or_panic(&module, &config);
-            let mut compiler = Compile::new(module, EvmCompiler::default()).with_opt_level(level);
+            let mut compiler =
+                Compile::new(module, EvmCompiler::default()).with_profile(level.profile());
             verify_module_or_panic(compiler.optimize(), &config);
             let artifacts = compiler
                 .compile()
@@ -3560,7 +3573,8 @@ object @Contract { section runtime { entry %entry; } }
                 assert_eq!(ObjectArgPromotion::default().run(&module).promoted_args, 1);
                 verify_module_or_panic(&module, &config);
             }
-            let mut compiler = Compile::new(module, EvmCompiler::default()).with_opt_level(level);
+            let mut compiler =
+                Compile::new(module, EvmCompiler::default()).with_profile(level.profile());
             verify_module_or_panic(compiler.optimize(), &config);
             let artifacts = compiler
                 .compile()
@@ -3828,7 +3842,8 @@ fn assert_evm_cases_at_all_optimization_levels(name: &str, source: &str) {
         let parsed = parse_sona(source);
         let cases = evm_directives::parse_evm_cases(&parsed.debug.module_comments).unwrap();
         assert!(!cases.is_empty(), "{name}: missing evm.case directives");
-        let compiler = Compile::new(parsed.module, EvmCompiler::default()).with_opt_level(level);
+        let compiler =
+            Compile::new(parsed.module, EvmCompiler::default()).with_profile(level.profile());
         let artifacts = compiler
             .compile()
             .unwrap_or_else(|errors| panic!("{name} {level:?}: {errors:?}"));
@@ -3920,7 +3935,7 @@ object @Contract {
 
     for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::Os] {
         let artifacts = Compile::new(parse_sona(source).module, EvmCompiler::default())
-            .with_opt_level(level)
+            .with_profile(level.profile())
             .compile()
             .unwrap_or_else(|errors| panic!("{level:?}: {errors:?}"));
         let init_bytes = &artifacts[0]
@@ -3990,7 +4005,7 @@ fn word_results_at_all_levels(
         .into_iter()
         .map(|level| {
             let compiler = Compile::new(parse_sona(&source).module, EvmCompiler::default())
-                .with_opt_level(level);
+                .with_profile(level.profile());
             let result = compiler
                 .compile()
                 .map_err(|err| format!("{err:?}"))

@@ -12,7 +12,7 @@ fn returned_local_allocations_are_rejected_natively() {
             parse_verified_native_module(alias_execution::CAPTURE_SOURCE),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level);
+        .with_profile(level.profile());
         let report = verify_module(
             compiler.optimize(),
             &VerifierConfig::for_level(VerificationLevel::Full),
@@ -38,7 +38,7 @@ fn object_alias_execution_matrix_at_all_optimization_levels() {
             parse_verified_native_module(alias_execution::SOURCE),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level);
+        .with_profile(level.profile());
         let module = compiler.optimize();
         let report = verify_module(module, &VerifierConfig::for_level(VerificationLevel::Full));
         assert!(report.is_ok(), "{level:?}: {report}");
@@ -60,7 +60,7 @@ fn zero_values_run_at_all_optimization_levels() {
             parse_verified_native_module(zero_values::ZERO_SOURCE),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .expect("the zero values compile");
         for &(name, expected) in zero_values::ZERO_CASES {
@@ -78,7 +78,7 @@ fn fresh_aggregate_routes_run_at_all_optimization_levels() {
             parse_verified_native_module(alias_execution::FRESH_SOURCE),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level)
+        .with_profile(level.profile())
         .compile()
         .expect("the routes compile");
         for &(name, expected) in alias_execution::FRESH_CASES {
@@ -123,7 +123,7 @@ fn incoming_aliases_execute_correctly_at_all_optimization_levels() {
             parse_verified_native_module(MIXED_CALLERS),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level);
+        .with_profile(level.profile());
         let module = compiler.optimize();
         let report = verify_module(module, &VerifierConfig::for_level(VerificationLevel::Full));
         assert!(report.is_ok(), "{level:?}: {report}");
@@ -153,7 +153,7 @@ fn closed_disjoint_callers_promote_without_inlining_at_optimized_levels() {
             parse_verified_native_module(alias_execution::DISJOINT_SOURCE),
             CraneliftJitBackend::new(),
         )
-        .with_opt_level(level);
+        .with_profile(level.profile());
         let module = compiler.optimize();
         let report = verify_module(module, &VerifierConfig::for_level(VerificationLevel::Full));
         assert!(report.is_ok(), "{report}");
@@ -205,7 +205,8 @@ block0:
         ObjectAggregateAbi::default().run(&module);
         let report = verify_module(&module, &VerifierConfig::for_level(VerificationLevel::Full));
         assert!(report.is_ok(), "{level:?}: {report}");
-        let mut compiler = Compile::new(module, CraneliftJitBackend::new()).with_opt_level(level);
+        let mut compiler =
+            Compile::new(module, CraneliftJitBackend::new()).with_profile(level.profile());
         let report = verify_module(
             compiler.optimize(),
             &VerifierConfig::for_level(VerificationLevel::Full),

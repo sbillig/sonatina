@@ -9,13 +9,13 @@ use sonatina_triple::{Architecture, EvmVersion, OperatingSystem, TargetTriple, V
 
 use crate::{
     backend::{Backend, BackendOptions},
-    isa::evm::{EvmBackend, ImmediateMaterializationMode, LateCleanupProfile},
+    isa::evm::EvmBackend,
     object::{
         CompileOptions, ObjectArtifact, ObjectCompileError, compile_all_objects,
         lowering::{MachinePassKind, ModuleSteps, StepKind},
     },
     optim::{Pipeline, steps::StepRecorder},
-    stackalloc::StackifySearchProfile,
+    profile::Profile,
     transform::aggregate::fold_fresh_aggregates,
 };
 
@@ -64,13 +64,13 @@ impl<B> Compile<B> {
         }
     }
 
-    pub fn with_opt_level(mut self, level: OptLevel) -> Self {
-        self.options.opt_level = level;
+    pub fn with_profile(mut self, profile: Profile) -> Self {
+        self.options.profile = profile;
         self
     }
 
-    pub fn opt_level(&self) -> OptLevel {
-        self.options.opt_level
+    pub fn profile(&self) -> &Profile {
+        &self.options.profile
     }
 
     pub fn module(&self) -> &Module {
@@ -105,7 +105,7 @@ impl<B: Backend> Compile<B> {
                     (MachinePassKind::FoldFresh, StepKind::FoldFresh),
                     || fold_fresh_aggregates(&self.module),
                 );
-                pipeline.run_recorded(&mut self.module, &mut recorder);
+                pipeline.run_recorded(&mut self.module, self.options.profile.passes, &mut recorder);
                 let steps = recorder.finish_module();
                 let replayed = steps
                     .replay(&before)
@@ -124,7 +124,7 @@ impl<B: Backend> Compile<B> {
                 self.module_steps = Some(steps);
             } else {
                 fold_fresh_aggregates(&self.module);
-                pipeline.run(&mut self.module);
+                pipeline.run_with(&mut self.module, self.options.profile.passes);
             }
             self.optimized = true;
         }
@@ -225,11 +225,7 @@ impl Backend for EvmCompiler {
     type Error = ObjectCompileError;
 
     fn pipeline(&self, options: &BackendOptions) -> Pipeline {
-        match options.opt_level {
-            OptLevel::O0 => Pipeline::none(),
-            OptLevel::O1 | OptLevel::O2 => Pipeline::speed(),
-            OptLevel::Os => Pipeline::size(),
-        }
+        options.profile.module.clone()
     }
 
     fn records_module_steps(&self) -> bool {
@@ -241,7 +237,7 @@ impl Backend for EvmCompiler {
         module: &Module,
         options: &BackendOptions,
     ) -> Result<Self::Artifact, Vec<Self::Error>> {
-        let backend = evm_backend_for_module(module, options.opt_level)?
+        let backend = evm_backend_for_module(module, &options.profile)?
             .with_lowering_record(self.emit_lowering);
         let opts = CompileOptions {
             emit_symtab: self.emit_symbol_table,
@@ -265,8 +261,8 @@ impl EvmCompile {
         }
     }
 
-    pub fn with_opt_level(mut self, level: OptLevel) -> Self {
-        self.inner = self.inner.with_opt_level(level);
+    pub fn with_profile(mut self, profile: Profile) -> Self {
+        self.inner = self.inner.with_profile(profile);
         self
     }
 
@@ -322,36 +318,9 @@ impl EvmCompile {
     }
 }
 
-impl OptLevel {
-    fn late_cleanup_profile(self) -> LateCleanupProfile {
-        match self {
-            OptLevel::O0 => LateCleanupProfile::Off,
-            OptLevel::O1 => LateCleanupProfile::Speed,
-            OptLevel::Os => LateCleanupProfile::Size,
-            OptLevel::O2 => LateCleanupProfile::Speed,
-        }
-    }
-
-    fn stackify_search_profile(self) -> StackifySearchProfile {
-        match self {
-            OptLevel::O0 => StackifySearchProfile::Fast,
-            OptLevel::O1 => StackifySearchProfile::GreedyWide,
-            OptLevel::Os | OptLevel::O2 => StackifySearchProfile::Exact,
-        }
-    }
-
-    fn immediate_materialization_mode(self) -> ImmediateMaterializationMode {
-        match self {
-            OptLevel::Os => ImmediateMaterializationMode::Size,
-            OptLevel::O2 => ImmediateMaterializationMode::Balanced,
-            OptLevel::O0 | OptLevel::O1 => ImmediateMaterializationMode::Gas,
-        }
-    }
-}
-
 pub(crate) fn evm_backend_for_module(
     module: &Module,
-    opt_level: OptLevel,
+    profile: &Profile,
 ) -> Result<EvmBackend, Vec<ObjectCompileError>> {
     let target = module.ctx.triple;
     if target != evm_osaka_triple() {
@@ -361,10 +330,7 @@ pub(crate) fn evm_backend_for_module(
         }]);
     }
 
-    Ok(EvmBackend::new(Evm::new(target))
-        .with_late_cleanup_profile(opt_level.late_cleanup_profile())
-        .with_stackify_search_profile(opt_level.stackify_search_profile())
-        .with_immediate_materialization_mode(opt_level.immediate_materialization_mode()))
+    Ok(EvmBackend::new(Evm::new(target)).with_profile(profile.clone()))
 }
 
 fn evm_osaka_triple() -> TargetTriple {
@@ -405,7 +371,7 @@ mod tests {
             _module: &Module,
             options: &BackendOptions,
         ) -> Result<Self::Artifact, Vec<Self::Error>> {
-            Ok(options.opt_level)
+            Ok(options.profile.level)
         }
     }
 
@@ -428,7 +394,9 @@ mod tests {
             assert_eq!(
                 format!(
                     "{:?}",
-                    EvmCompiler::default().pipeline(&BackendOptions { opt_level })
+                    EvmCompiler::default().pipeline(&BackendOptions {
+                        profile: opt_level.profile()
+                    })
                 ),
                 format!("{pipeline:?}"),
             );
@@ -553,9 +521,9 @@ object @Contract {
   }
 }
 "#;
-        let optimize = |opt_level, record| {
+        let optimize = |opt_level: OptLevel, record| {
             let mut compile = EvmCompile::new(parse_module(source).unwrap().module)
-                .with_opt_level(opt_level)
+                .with_profile(opt_level.profile())
                 .with_lowering_record(record);
             compile.optimize();
             compile.module_steps().map(|steps| {
@@ -578,7 +546,7 @@ object @Contract {
     fn generic_compile_passes_optimization_level_to_backend() {
         let module = module_for_evm(EvmVersion::Osaka);
         let level = Compile::new(module, OptionsBackend)
-            .with_opt_level(OptLevel::O2)
+            .with_profile(OptLevel::O2.profile())
             .compile()
             .unwrap();
         assert_eq!(level, OptLevel::O2);
