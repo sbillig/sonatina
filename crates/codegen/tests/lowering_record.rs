@@ -9,11 +9,11 @@ use sonatina_codegen::{
         CompileOptions, ObjectArtifact, compile_all_objects, encode_gv_initializer_to_bytes,
         lowering::{
             CodeLabel, CodePoint, FixedMallocRule, FuncLowering, MallocLowering, ObjLocLowering,
-            SectionLowering, SpillLocation, StableLowering, StackSlot,
+            SectionLowering, SpillLocation, StableLowering, StackSlot, StepKind,
         },
     },
 };
-use sonatina_ir::{BlockId, isa::evm::Evm};
+use sonatina_ir::{BlockId, ir_writer::ModuleWriter, isa::evm::Evm};
 use sonatina_parser::parse_module;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -591,6 +591,26 @@ fn check_fixture(source: &str, levels: &[OptLevel]) {
                 check_record(lowering, &recorded.bytes);
             }
         }
+        // The record of the module optimizer leads from the module before it to
+        // the module after it, each inline step by its call alone.
+        let module = parse_module(source).expect("fixture parses").module;
+        let before = ModuleWriter::new(&module).dump_string();
+        let mut compile = EvmCompile::new(module)
+            .with_profile(opt.profile())
+            .with_lowering_record(true);
+        let after = ModuleWriter::new(compile.optimize()).dump_string();
+        let steps = compile.module_steps().expect("the steps are recorded");
+        if let Err(error) = steps.check(&before, &after) {
+            panic!("{error} at {opt:?}");
+        }
+        assert!(
+            steps
+                .passes
+                .iter()
+                .flat_map(|pass| &pass.steps)
+                .all(|step| step.kind != StepKind::InlineDiff),
+            "an inline step at {opt:?} is not rebuilt"
+        );
     }
 }
 

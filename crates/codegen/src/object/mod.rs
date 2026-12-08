@@ -4,6 +4,7 @@ pub mod data;
 pub mod error;
 pub mod link;
 pub mod lowering;
+pub mod module_steps;
 pub mod resolve;
 
 use crate::isa::evm::PushWidthPolicy;

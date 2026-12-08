@@ -5,7 +5,7 @@ use sonatina_ir::{
     module::FuncRef, visitor::Visitor,
 };
 
-use crate::{cfg_edit::CfgEditor, object::lowering::InlineShape, optim::inst_size};
+use crate::{cfg_edit::CfgEditor, object::module_steps::InlineShape, optim::inst_size};
 
 use super::{CallChanges, SiteCopy, cost::SummaryKey, rewrite::OperandRewriter};
 
@@ -251,6 +251,7 @@ pub(super) fn try_inline_callsite_full(
                 from_block: new_block,
                 values: ret_values,
             });
+            copy.returns.push(old_block);
         } else {
             let mut term = callee.dfg.clone_inst(term_id);
             {

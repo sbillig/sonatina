@@ -5,7 +5,7 @@ use smallvec::SmallVec;
 use sonatina_ir::{
     BlockId, ControlFlowGraph, Function, InstDowncast, InstId, Module, Value, ValueId,
     inst::control_flow,
-    ir_writer::FuncWriter,
+    ir_writer::{FuncWriteCtx, IrWrite},
     module::{FuncHints, FuncRef},
 };
 
@@ -14,7 +14,10 @@ use crate::{
     domtree::DomTree,
     loop_analysis::LoopTree,
     module_analysis,
-    object::lowering::{GvnOperand, InlineShape, InlineSite, MachinePassKind, StepFacts, StepKind},
+    object::{
+        lowering::MachinePassKind,
+        module_steps::{IdRun, InlineShape, InlineSite},
+    },
     transform::aggregate::scalarize::AggregateScalarize,
 };
 
@@ -66,6 +69,8 @@ struct SiteCopy {
     blocks: Vec<(BlockId, BlockId)>,
     values: Vec<(ValueId, ValueId)>,
     cont: Option<BlockId>,
+    /// The callee's blocks that return, in the order of the results' phis.
+    returns: Vec<BlockId>,
     results: SmallVec<[ValueId; 2]>,
 }
 
@@ -76,82 +81,57 @@ impl SiteCopy {
             blocks: Vec::new(),
             values: Vec::new(),
             cont: None,
+            returns: Vec::new(),
             results: SmallVec::new(),
         }
     }
 }
 
 /// The call of `site` in `caller` of `module`, before it is inlined: its block
-/// and its position in the block, and whether `snapshot`, the copy of the
-/// callee the inliner would copy, is not the callee's current body.
-fn site_before(
-    module: &Module,
-    caller: FuncRef,
-    site: &CallSite,
-    snapshot: Option<&Function>,
-) -> (BlockId, u32, bool) {
-    let (block, index) = module.func_store.view(caller, |caller| {
+/// and its line in the block.
+fn site_before(module: &Module, caller: FuncRef, site: &CallSite) -> (BlockId, u32) {
+    module.func_store.view(caller, |caller| {
         let block = caller.layout.inst_block(site.call_inst);
         let index = caller
             .layout
             .iter_inst(block)
             .position(|inst| inst == site.call_inst)
             .expect("the call is in its block");
-        (block, index)
-    });
-    let stale = snapshot.is_some_and(|snapshot| {
-        let text = FuncWriter::new(site.callee, snapshot).dump_string();
-        module.func_store.view(site.callee, |live| {
-            FuncWriter::new(site.callee, live).dump_string() != text
-        })
-    });
-    (block, index as u32, stale)
+        (block, index as u32)
+    })
 }
 
 /// Records the step that inlined the call of `site` into `caller` of
-/// `module`, as `before` found the call, in the iteration `iteration`.
+/// `module`, at `block` and `index` as `site_before` found it.
 fn record_site(
     recorder: &mut StepRecorder,
     module: &Module,
     caller: FuncRef,
     site: &CallSite,
-    (block, index, stale_callee): (BlockId, u32, bool),
-    iteration: usize,
+    (block, index): (BlockId, u32),
     copy: SiteCopy,
 ) {
     let results = module.func_store.view(caller, |func| {
+        let ctx = FuncWriteCtx::new(func, caller);
         copy.results
             .iter()
-            .map(|&value| GvnOperand::of(func, value))
+            .map(|value| value.dump_string(&ctx))
             .collect()
     });
-    let kind = match copy.shape {
-        InlineShape::Full => StepKind::InlineFull,
-        _ => StepKind::InlineTrivial,
-    };
-    let inline = InlineSite {
+    let site = InlineSite {
         callee: module
             .ctx
             .func_sig(site.callee, |sig| sig.name().to_string()),
         block,
         index,
         shape: copy.shape,
-        blocks: copy.blocks,
-        values: copy.values,
+        blocks: IdRun::runs(copy.blocks.iter().map(|(from, to)| (from.0, to.0))),
+        values: IdRun::runs(copy.values.iter().map(|(from, to)| (from.0, to.0))),
         cont: copy.cont,
+        returns: copy.returns,
         results,
-        iteration: iteration as u32,
-        stale_callee,
     };
-    recorder.module_pass_step(
-        module,
-        caller,
-        kind,
-        StepFacts {
-            inline: Some(inline),
-            ..StepFacts::default()
-        },
-    );
+    recorder.inline_step(module, caller, site);
 }
 
 /// The functions inlined to create each call site, as LLVM's inliner keeps
@@ -587,7 +567,7 @@ impl Inliner {
                         .is_some_and(trivial::summary_changes_cfg);
                     // The call as the record of its step, if the run records,
                     // finds it.
-                    let before = || site_before(module, caller_ref, &site, snapshot_callee);
+                    let before = || site_before(module, caller_ref, &site);
                     let trivial_changes = if let Some(plan_summary) = trivial_plan {
                         let plan = snapshot_callee.map_or_else(
                             || {
@@ -611,7 +591,7 @@ impl Inliner {
                         changed = true;
                         changes.apply(&mut call_counts);
                         if let (Some(recorder), Some(before)) = (recorder.as_deref_mut(), before) {
-                            record_site(recorder, module, caller_ref, &site, before, iter, copy);
+                            record_site(recorder, module, caller_ref, &site, before, copy);
                         }
                         if let Some(before) = &calls_before {
                             self.history.record(
@@ -753,7 +733,6 @@ impl Inliner {
                                     caller_ref,
                                     &site,
                                     before,
-                                    iter,
                                     result.copy,
                                 );
                             }

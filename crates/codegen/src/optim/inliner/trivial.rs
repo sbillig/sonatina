@@ -11,7 +11,7 @@ use sonatina_ir::{
 
 use crate::{
     cfg_edit::CfgEditor,
-    object::lowering::InlineShape,
+    object::module_steps::InlineShape,
     optim::{call_purity::is_nonmutating_returning_call, inst_size},
 };
 

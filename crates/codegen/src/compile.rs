@@ -4,7 +4,7 @@
 //! [`Compile`] is the generic entry point. [`EvmCompile`] preserves the
 //! existing EVM-specific convenience API.
 
-use sonatina_ir::{InstId, Module, ir_writer::ModuleWriter, isa::evm::Evm, module::FuncRef};
+use sonatina_ir::{InstId, Module, isa::evm::Evm, module::FuncRef};
 use sonatina_triple::{Architecture, EvmVersion, OperatingSystem, TargetTriple, Vendor};
 
 use crate::{
@@ -12,7 +12,8 @@ use crate::{
     isa::evm::EvmBackend,
     object::{
         CompileOptions, ObjectArtifact, ObjectCompileError, compile_all_objects,
-        lowering::{MachinePassKind, ModuleSteps, StepKind},
+        lowering::{MachinePassKind, StepKind},
+        module_steps::ModuleSteps,
     },
     optim::{Pipeline, steps::StepRecorder},
     profile::Profile,
@@ -91,13 +92,14 @@ impl<B> Compile<B> {
 impl<B: Backend> Compile<B> {
     /// Run the backend's optimization pipeline (idempotent) and return a
     /// reference to the optimized module for inspection or IR dumping. A
-    /// backend that records the steps checks that they lead from the text of
-    /// the module before to the text of the module after.
+    /// backend that records the steps (`Backend::records_module_steps`) keeps
+    /// them; `ModuleSteps::check` checks them against the texts of the module
+    /// before and after.
     pub fn optimize(&mut self) -> &Module {
         if !self.optimized {
             let pipeline = self.backend.pipeline(&self.options);
+            let passes = self.options.profile.passes;
             if self.backend.records_module_steps() {
-                let before = ModuleWriter::new(&self.module).dump_string();
                 let mut recorder = StepRecorder::for_module(&self.module);
                 StepRecorder::run_module_pass(
                     Some(&mut recorder),
@@ -105,26 +107,11 @@ impl<B: Backend> Compile<B> {
                     (MachinePassKind::FoldFresh, StepKind::FoldFresh),
                     || fold_fresh_aggregates(&self.module),
                 );
-                pipeline.run_recorded(&mut self.module, self.options.profile.passes, &mut recorder);
-                let steps = recorder.finish_module();
-                let replayed = steps
-                    .replay(&before)
-                    .unwrap_or_else(|error| panic!("the module steps do not replay: {error}"));
-                let after = ModuleWriter::new(&self.module).dump_string();
-                assert!(
-                    replayed == after,
-                    "the module steps lead to another module, from line {}",
-                    replayed
-                        .lines()
-                        .zip(after.lines())
-                        .take_while(|(replayed, after)| replayed == after)
-                        .count()
-                        + 1
-                );
-                self.module_steps = Some(steps);
+                pipeline.run_recorded(&mut self.module, passes, &mut recorder);
+                self.module_steps = Some(recorder.finish_module());
             } else {
                 fold_fresh_aggregates(&self.module);
-                pipeline.run_with(&mut self.module, self.options.profile.passes);
+                pipeline.run_with(&mut self.module, passes);
             }
             self.optimized = true;
         }
@@ -343,7 +330,7 @@ fn evm_osaka_triple() -> TargetTriple {
 
 #[cfg(test)]
 mod tests {
-    use sonatina_ir::{InstId, Module, isa::evm::Evm, module::FuncRef};
+    use sonatina_ir::{InstId, Module, ir_writer::ModuleWriter, isa::evm::Evm, module::FuncRef};
     use sonatina_parser::parse_module;
     use sonatina_triple::{EvmVersion, OperatingSystem, TargetTriple};
 
@@ -522,11 +509,14 @@ object @Contract {
 }
 "#;
         let optimize = |opt_level: OptLevel, record| {
-            let mut compile = EvmCompile::new(parse_module(source).unwrap().module)
+            let module = parse_module(source).unwrap().module;
+            let before = ModuleWriter::new(&module).dump_string();
+            let mut compile = EvmCompile::new(module)
                 .with_profile(opt_level.profile())
                 .with_lowering_record(record);
-            compile.optimize();
+            let after = ModuleWriter::new(compile.optimize()).dump_string();
             compile.module_steps().map(|steps| {
+                steps.check(&before, &after).unwrap();
                 steps
                     .passes
                     .iter()

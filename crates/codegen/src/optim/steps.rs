@@ -1,5 +1,6 @@
 //! The steps a pass reports while it transforms a function, for the record
-//! of the machine stage (`object::lowering::MachineSteps`).
+//! of the machine stage (`object::lowering::MachineSteps`) and of the module
+//! optimizer (`object::module_steps::ModuleSteps`).
 
 use std::{collections::BTreeMap, mem};
 
@@ -14,9 +15,15 @@ use super::pipeline::Pass;
 use crate::{
     analysis::func_behavior,
     isa::evm::LateCleanupProfile,
-    object::lowering::{
-        FuncSnap, FuncStep, FuncSummary, MachinePass, MachinePassKind, MachineStep, MachineSteps,
-        ModuleSteps, StepFacts, StepKind,
+    object::{
+        lowering::{
+            FuncSnap, FuncStep, FuncSummary, MachinePass, MachinePassKind, MachineStep,
+            MachineSteps, StepFacts, StepKind,
+        },
+        module_steps::{
+            InlineShape, InlineSite, ModuleFuncStep, ModulePass, ModuleStep, ModuleSteps,
+            line_edits, rebuild,
+        },
     },
 };
 
@@ -124,6 +131,85 @@ fn reads_behavior(kind: MachinePassKind) -> bool {
     )
 }
 
+/// The record of the module optimizer, made of each pass as it ends.
+struct ModuleRecord {
+    /// Each function's text as the passes so far leave it, in the module's
+    /// order.
+    texts: Vec<(String, String)>,
+    passes: Vec<ModulePass>,
+    /// The call of each inline step of the running pass.
+    sites: Vec<InlineSite>,
+}
+
+impl ModuleRecord {
+    fn text(&self, name: &str) -> &str {
+        self.texts
+            .iter()
+            .find(|(func, _)| func == name)
+            .map(|(_, text)| text.as_str())
+            .expect("the record follows the function")
+    }
+
+    /// Adds `pass`: each change of a function as line edits against its text
+    /// before, but each inline step as its call, if the caller's text after it
+    /// is what `rebuild` makes; an inline step it does not make is an
+    /// `InlineDiff`.
+    fn push(&mut self, pass: MachinePass) {
+        let mut sites = mem::take(&mut self.sites).into_iter();
+        let mut steps = Vec::with_capacity(pass.steps.len());
+        for step in pass.steps {
+            let inline = matches!(step.kind, StepKind::InlineTrivial | StepKind::InlineFull);
+            let mut kind = step.kind;
+            let mut funcs = Vec::with_capacity(step.funcs.len());
+            for FuncStep { out, facts } in step.funcs {
+                let site = inline.then(|| sites.next().expect("each inline step has its call"));
+                let before = self.text(&out.func);
+                let rebuilt = site.as_ref().is_some_and(|site| {
+                    self.texts.iter().any(|(func, callee)| {
+                        *func == site.callee
+                            && rebuild(before, callee, site).is_ok_and(|text| text == out.text)
+                    })
+                });
+                if inline && !rebuilt {
+                    kind = StepKind::InlineDiff;
+                }
+                let edits = if rebuilt {
+                    Vec::new()
+                } else {
+                    line_edits(before, &out.text)
+                };
+                let (_, text) = self
+                    .texts
+                    .iter_mut()
+                    .find(|(func, _)| *func == out.func)
+                    .expect("the record follows the function");
+                *text = out.text;
+                funcs.push(ModuleFuncStep {
+                    func: out.func,
+                    edits,
+                    inline: site,
+                    facts,
+                });
+            }
+            steps.push(ModuleStep { kind, funcs });
+        }
+        self.texts.retain(|(func, _)| !pass.removed.contains(func));
+        let added: Vec<_> = pass
+            .added
+            .into_iter()
+            .map(|snap| (snap.func, snap.text))
+            .collect();
+        self.texts.extend(added.iter().cloned());
+        self.passes.push(ModulePass {
+            kind: pass.kind,
+            decls: pass.decls,
+            added,
+            removed: pass.removed,
+            steps,
+        });
+    }
+}
+
 /// Records the passes over a section's functions (`MachineSteps`), or over a
 /// module (`ModuleSteps`), as they run.
 pub(crate) struct StepRecorder {
@@ -141,8 +227,9 @@ pub(crate) struct StepRecorder {
     running_module: Option<MachinePassKind>,
     /// The steps the running module pass took one function at a time.
     module_pass_steps: Vec<MachineStep>,
-    /// The passes list the function behavior they read.
-    behavior: bool,
+    /// For the record of the module optimizer, which takes the passes as they
+    /// end, and whose passes list no function behavior.
+    module: Option<ModuleRecord>,
 }
 
 impl StepRecorder {
@@ -165,7 +252,7 @@ impl StepRecorder {
             running: None,
             running_module: None,
             module_pass_steps: Vec::new(),
-            behavior: true,
+            module: None,
         }
     }
 
@@ -181,19 +268,39 @@ impl StepRecorder {
     }
 
     /// Starts the record of the module optimizer on `module` as it is, which
-    /// follows all its functions and its declarations, and lists no function
-    /// behavior.
+    /// follows all its functions and its declarations.
     pub(crate) fn for_module(module: &Module) -> Self {
+        let recorder = Self::new_with_decls(module, &module.funcs());
+        let texts = recorder
+            .current
+            .iter()
+            .map(|snap| (snap.func.clone(), snap.text.clone()))
+            .collect();
         Self {
             lowered: Vec::new(),
-            behavior: false,
-            ..Self::new_with_decls(module, &module.funcs())
+            module: Some(ModuleRecord {
+                texts,
+                passes: Vec::new(),
+                sites: Vec::new(),
+            }),
+            ..recorder
         }
     }
 
     pub(crate) fn finish_module(self) -> ModuleSteps {
         ModuleSteps {
-            passes: self.passes,
+            passes: self
+                .module
+                .expect("a record of the module optimizer")
+                .passes,
+        }
+    }
+
+    /// Adds `pass` to the record.
+    fn push(&mut self, pass: MachinePass) {
+        match &mut self.module {
+            Some(module) => module.push(pass),
+            None => self.passes.push(pass),
         }
     }
 
@@ -262,7 +369,7 @@ impl StepRecorder {
                 .map(|&kind| {
                     (
                         kind,
-                        (self.behavior && reads_behavior(kind))
+                        (self.module.is_none() && reads_behavior(kind))
                             .then(|| func_behavior::export(module)),
                     )
                 })
@@ -317,14 +424,16 @@ impl StepRecorder {
                 passes[pass].steps.push(step);
             }
         }
-        self.passes.extend(passes);
+        for pass in passes {
+            self.push(pass);
+        }
     }
 
     /// Records the pass `kind` as one that did not run: it has no step, and
     /// lists no function behavior, which it read none of.
     pub(crate) fn record_empty_pass(&mut self, module: &Module, kind: MachinePassKind) {
         self.assert_unchanged(module, &format!("{kind:?}"));
-        self.passes.push(MachinePass {
+        self.push(MachinePass {
             kind,
             func_behavior: None,
             decls: None,
@@ -342,16 +451,14 @@ impl StepRecorder {
         self.running_module = Some(kind);
     }
 
-    /// Records, in the module pass running, a step of `kind` that changed
-    /// `func` of `module` alone, relying on `facts`.
-    pub(crate) fn module_pass_step(
-        &mut self,
-        module: &Module,
-        func: FuncRef,
-        kind: StepKind,
-        facts: StepFacts,
-    ) {
+    /// Records, in the module pass running, the step that inlined `site` into
+    /// `func` of `module`, changing it alone.
+    pub(crate) fn inline_step(&mut self, module: &Module, func: FuncRef, site: InlineSite) {
         let pass = self.running_module.expect("a module pass is running");
+        let kind = match site.shape {
+            InlineShape::Full => StepKind::InlineFull,
+            _ => StepKind::InlineTrivial,
+        };
         let snap = self
             .current
             .iter_mut()
@@ -364,12 +471,20 @@ impl StepRecorder {
         snap.clone_from(&out);
         self.module_pass_steps.push(MachineStep {
             kind,
-            funcs: vec![FuncStep { out, facts }],
+            funcs: vec![FuncStep {
+                out,
+                facts: StepFacts::default(),
+            }],
         });
+        self.module
+            .as_mut()
+            .expect("inline steps are of the module optimizer")
+            .sites
+            .push(site);
     }
 
     /// Ends the pass `begin_module_pass` started: its steps are those
-    /// `module_pass_step` recorded, and then a step of kind `step`, if it has
+    /// `inline_step` recorded, and then a step of kind `step`, if it has
     /// one, that lists the other functions it changed, in the section's
     /// order; the pass lists the functions it added, as they are now, and the
     /// names of those it dropped. `order` is the functions of `module` in the
@@ -442,10 +557,11 @@ impl StepRecorder {
                     funcs: changed,
                 }),
         );
-        self.passes.push(MachinePass {
+        let func_behavior =
+            (self.module.is_none() && reads_behavior(kind)).then(|| func_behavior::export(module));
+        self.push(MachinePass {
             kind,
-            func_behavior: (self.behavior && reads_behavior(kind))
-                .then(|| func_behavior::export(module)),
+            func_behavior,
             decls,
             added,
             removed,
@@ -548,13 +664,12 @@ impl From<Pass> for MachinePassKind {
 
 #[cfg(test)]
 mod tests {
-    use sonatina_ir::ir_writer::ModuleWriter;
     use sonatina_parser::parse_module;
 
     use super::StepRecorder;
     use crate::{
         isa::evm::LateCleanupProfile,
-        object::lowering::{MachinePass, MachinePassKind, ModuleSteps, StepKind},
+        object::lowering::{MachinePassKind, StepKind},
         optim::pipeline::{Pass, PassOptions, run_function_pass_round},
         transform::aggregate::cleanup_dead_aggregate_alloca_trees,
     };
@@ -809,32 +924,6 @@ func private %g() {
         let funcs = parsed.module.funcs();
         let recorder = StepRecorder::new(&parsed.module, &funcs[..1]);
         recorder.assert_unchanged(&parsed.module, "test");
-    }
-
-    /// The record of no pass leads from the text of a module to itself, and one
-    /// that drops a function the module does not have does not replay.
-    #[test]
-    fn module_steps_replay_on_the_text_of_the_module() {
-        let parsed = parse_module(TWO_FUNCS).unwrap();
-        let text = ModuleWriter::new(&parsed.module).dump_string();
-        assert_eq!(
-            ModuleSteps { passes: Vec::new() }.replay(&text),
-            Ok(text.clone())
-        );
-        let drops = ModuleSteps {
-            passes: vec![MachinePass {
-                kind: MachinePassKind::DeadFuncElim,
-                func_behavior: None,
-                decls: None,
-                added: Vec::new(),
-                removed: vec!["h".to_string()],
-                steps: Vec::new(),
-            }],
-        };
-        assert_eq!(
-            drops.replay(&text),
-            Err("DeadFuncElim: no function %h to drop".to_string())
-        );
     }
 
     /// A record that follows the functions of its module takes them all.

@@ -1568,7 +1568,7 @@ mod tests {
     use super::*;
     use smallvec::smallvec;
     use sonatina_ir::{
-        BlockId, Type, ValueId,
+        BlockId, Type,
         builder::test_util::*,
         inst::{
             arith::{Add, Mul},
@@ -1582,7 +1582,7 @@ mod tests {
     use sonatina_parser::parse_module;
     use sonatina_verifier::{VerificationLevel, VerifierConfig, verify_module};
 
-    use crate::object::lowering::{GvnOperand, InlineShape};
+    use crate::object::module_steps::{IdRun, InlineShape, rebuild};
 
     /// Without [`PassOptions::return_data_size_bound`], known bits keeps a
     /// mask of the return data size that the bound makes redundant.
@@ -3980,10 +3980,9 @@ object @O {
                 .collect();
             let kinds: Vec<_> = steps.passes.iter().map(|pass| pass.kind).collect();
             assert_eq!(kinds, expected);
-            assert!(steps.passes.iter().all(|pass| pass.func_behavior.is_none()));
             assert_eq!(steps.passes[1].removed, ["id", "inc", "pick"]);
             let after = ModuleWriter::new(&module).dump_string();
-            assert_eq!(steps.replay(&before), Ok(after.clone()));
+            assert_eq!(steps.check(&before, &after), Ok(()));
 
             let mut unrecorded = parse_module(CALLS).unwrap().module;
             pipeline.run(&mut unrecorded);
@@ -3993,7 +3992,7 @@ object @O {
 
     /// The first inline round takes a step for each call it inlines, of the
     /// caller, with what it copied of the callee and what the call's results
-    /// became.
+    /// stand for after it, from which `rebuild` makes the caller.
     #[test]
     fn recorded_inline_steps_list_their_call() {
         let mut module = parse_module(CALLS).unwrap().module;
@@ -4007,8 +4006,9 @@ object @O {
                 let [func] = &step.funcs[..] else {
                     panic!("an inline step changes one function: {step:?}");
                 };
-                assert_eq!(func.out.func, "entry");
-                (step.kind, func.facts.inline.clone().unwrap())
+                assert_eq!(func.func, "entry");
+                assert!(func.edits.is_empty(), "{step:?}");
+                (step.kind, func.inline.clone().unwrap())
             })
             .collect();
         let [
@@ -4019,12 +4019,17 @@ object @O {
         else {
             panic!("{sites:?}");
         };
+        let ids = |runs: &[IdRun]| -> Vec<u32> {
+            runs.iter()
+                .flat_map(|run| run.callee..run.callee + run.len)
+                .collect()
+        };
 
         assert_eq!(
             (id.callee.as_str(), id.shape, id.block, id.index),
             ("id", InlineShape::Remove, BlockId(0), 0)
         );
-        assert_eq!(id.results, [GvnOperand::Value(ValueId(0))]);
+        assert_eq!(id.results, ["v0"]);
         assert!(id.values.is_empty() && id.blocks.is_empty() && id.cont.is_none());
 
         // The call to `%inc` is first in its block once the call to `%id` is
@@ -4033,38 +4038,170 @@ object @O {
             (inc.callee.as_str(), inc.shape, inc.block, inc.index),
             ("inc", InlineShape::Splice, BlockId(0), 0)
         );
-        let [(ValueId(1), added)] = inc.values[..] else {
+        let [
+            IdRun {
+                callee: 1,
+                caller: added,
+                len: 1,
+            },
+        ] = inc.values[..]
+        else {
             panic!("{inc:?}");
         };
-        assert_eq!(inc.results, [GvnOperand::Value(added)]);
+        assert_eq!(inc.results, [format!("v{added}")]);
 
-        // The added statement goes before the call to `%pick`.
+        // The added statement goes before the call to `%pick`, whose two
+        // returns meet in a phi.
         assert_eq!(
             (pick.callee.as_str(), pick.shape, pick.block, pick.index),
             ("pick", InlineShape::Full, BlockId(0), 1)
         );
-        let copied: Vec<_> = pick.blocks.iter().map(|&(block, _)| block).collect();
-        assert_eq!(copied, [BlockId(0), BlockId(1), BlockId(2)]);
-        let copied: Vec<_> = pick.values.iter().map(|&(value, _)| value).collect();
-        assert_eq!(copied, [ValueId(1), ValueId(2)]);
-        let cont = pick.cont.expect("`%pick` returns");
-        // Two returns meet in a phi of the continuation.
-        let [GvnOperand::Value(phi)] = pick.results[..] else {
-            panic!("{pick:?}");
+        assert_eq!(ids(&pick.blocks), [0, 1, 2]);
+        assert_eq!(ids(&pick.values), [1, 2]);
+        assert!(pick.cont.is_some());
+        let mut returns = pick.returns.clone();
+        returns.sort_unstable();
+        assert_eq!(returns, [BlockId(1), BlockId(2)]);
+        assert_eq!(pick.results.len(), 1);
+    }
+
+    /// The inliner's steps of the shapes that end a block, `splice_term` and
+    /// `full` with a callee that never returns, are made by `rebuild`: the
+    /// rest of the call's block goes, and so do the phi incoming values from
+    /// it, which leaves a phi of one value that goes too.
+    #[test]
+    fn recorded_inline_steps_that_end_a_block_rebuild() {
+        let source = r#"
+target = "evm-ethereum-osaka"
+
+func private %stop(v0.i256) {
+    block0:
+        mstore 0.i256 v0 i256;
+        evm_revert 0.i256 32.i256;
+}
+
+func inline(always) private %fail(v0.i256) {
+    block0:
+        v1.i1 = lt v0 10.i256;
+        br v1 block1 block2;
+
+    block1:
+        evm_revert 0.i256 0.i256;
+
+    block2:
+        evm_revert 0.i256 32.i256;
+}
+
+func public %ends(v0.i256) {
+    block0:
+        call %stop v0;
+        evm_stop;
+}
+
+func public %entry(v0.i256) -> i256 {
+    block0:
+        v1.i1 = is_zero v0;
+        br v1 block1 block2;
+
+    block1:
+        call %fail v0;
+        jump block2;
+
+    block2:
+        v2.i256 = phi (1.i256 block0) (v0 block1);
+        return v2;
+}
+
+object @O {
+    section runtime {
+        entry %entry;
+        include %ends;
+    }
+}
+"#;
+        let mut module = parse_module(source).unwrap().module;
+        let before = ModuleWriter::new(&module).dump_string();
+        let mut recorder = StepRecorder::for_module(&module);
+        Pipeline::speed().run_recorded(&mut module, PassOptions::default(), &mut recorder);
+        let steps = recorder.finish_module();
+        assert_eq!(
+            steps.check(&before, &ModuleWriter::new(&module).dump_string()),
+            Ok(())
+        );
+        let shapes: Vec<_> = steps.passes[0]
+            .steps
+            .iter()
+            .map(|step| {
+                let site = step.funcs[0].inline.as_ref().unwrap();
+                (step.kind, site.shape, site.cont)
+            })
+            .collect();
+        assert_eq!(shapes.len(), 2, "{shapes:?}");
+        assert!(shapes.contains(&(StepKind::InlineTrivial, InlineShape::SpliceTerm, None)));
+        assert!(shapes.contains(&(StepKind::InlineFull, InlineShape::Full, None)));
+    }
+
+    /// A full inline of a call with two results that two returns give takes
+    /// a phi of each result, the last first, which `rebuild` makes too. Fe
+    /// makes no such call, so this is the hand-off's test vector of several
+    /// results, which the test prints.
+    #[test]
+    fn recorded_full_inline_of_two_results_rebuilds() {
+        let source = r#"
+target = "evm-ethereum-osaka"
+
+func inline(always) private %two(v0.i256) -> (i256, i256) {
+    block0:
+        v1.i1 = lt v0 10.i256;
+        br v1 block1 block2;
+
+    block1:
+        return (v0, 1.i256);
+
+    block2:
+        v2.i256 = add v0 1.i256;
+        return (v2, 2.i256);
+}
+
+func public %entry(v0.i256) -> i256 {
+    block0:
+        (v1.i256, v2.i256) = call %two v0;
+        v3.i256 = add v1 v2;
+        return v3;
+}
+
+object @O {
+    section runtime {
+        entry %entry;
+    }
+}
+"#;
+        let mut module = parse_module(source).unwrap().module;
+        let text = |module: &Module, name: &str| {
+            let func = module
+                .funcs()
+                .into_iter()
+                .find(|&func| module.ctx.func_sig(func, |sig| sig.name() == name))
+                .unwrap();
+            module.func_store.view(func, |function| {
+                FuncWriter::new(func, function).dump_string()
+            })
         };
-        let text = &steps.passes[0].steps[2].funcs[0].out.text;
-        let cont_text = text
-            .split(&format!("    block{}:\n", cont.0))
-            .nth(1)
-            .unwrap();
-        assert!(
-            cont_text.starts_with(&format!("        v{}.i256 = phi", phi.0)),
-            "{text}"
+        let (caller, callee) = (text(&module, "entry"), text(&module, "two"));
+        let before = ModuleWriter::new(&module).dump_string();
+        let mut recorder = StepRecorder::for_module(&module);
+        Pipeline::speed().run_recorded(&mut module, PassOptions::default(), &mut recorder);
+        let steps = recorder.finish_module();
+        assert_eq!(
+            steps.check(&before, &ModuleWriter::new(&module).dump_string()),
+            Ok(())
         );
-        assert!(
-            sites
-                .iter()
-                .all(|(_, site)| site.iteration == 0 && !site.stale_callee)
-        );
+        let step = &steps.passes[0].steps[0];
+        assert_eq!(step.kind, StepKind::InlineFull);
+        let site = step.funcs[0].inline.as_ref().unwrap();
+        assert_eq!(site.results.len(), 2);
+        let after = rebuild(&caller, &callee, site).unwrap();
+        assert_eq!(after.matches(" = phi ").count(), 2, "{after}");
+        println!("caller:\n{caller}\ncallee:\n{callee}\nsite: {site:?}\nafter:\n{after}");
     }
 }
