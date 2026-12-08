@@ -132,7 +132,7 @@ impl ObjectReturnOutParam {
         let mut synthetic_out_args = LocalObjectArgMap::default();
 
         loop {
-            let object_effects = compute_object_effect_summaries(module);
+            let object_effects = compute_object_effect_summaries(module, true);
             let plans = self.collect_plans(module, &object_effects);
             if plans.is_empty() {
                 return synthetic_out_args;
@@ -264,7 +264,7 @@ impl ObjectReturnOutParam {
             return None;
         }
         let mut layout_cache = shape::AggregateLayoutCache::default();
-        let mut snapshot = ProvenanceSnapshot::new(function, Some(object_effects));
+        let mut snapshot = ProvenanceSnapshot::new(function, Some(object_effects), true);
         let provenance_facts = AggregateFacts::from_root_slices(
             function,
             function.ctx(),
@@ -1387,7 +1387,7 @@ block3:
         let make_pair = lookup_func(&module, "make_pair");
         let wrapper = lookup_func(&module, "wrapper");
         let mut pass = ObjectReturnOutParam;
-        let object_effects = compute_object_effect_summaries(&module);
+        let object_effects = compute_object_effect_summaries(&module, true);
 
         let candidates = pass.collect_candidate_plans(&module, &object_effects);
         assert!(candidates.contains_key(&make_pair));

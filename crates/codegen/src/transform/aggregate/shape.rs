@@ -1643,11 +1643,11 @@ block0:
         );
         let report = verify_module(&module, &VerifierConfig::for_level(VerificationLevel::Full));
         assert!(report.is_ok(), "{report}");
-        let effects = compute_object_effect_summaries(&module);
+        let effects = compute_object_effect_summaries(&module, true);
         let func_ref = module.funcs()[0];
         module.func_store.view(func_ref, |func| {
             let mut cache = AggregateLayoutCache::default();
-            let mut snapshot = ProvenanceSnapshot::new(func, Some(&effects));
+            let mut snapshot = ProvenanceSnapshot::new(func, Some(&effects), true);
             let facts = AggregateFacts::for_call_planner(func, &mut cache, &mut snapshot);
             assert_eq!(
                 facts.root_slices()[&func.arg_values[0]].leaf_count,

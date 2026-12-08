@@ -426,7 +426,7 @@ impl Inliner {
             let object_effects = self
                 .config
                 .enable_full_inliner
-                .then(|| compute_object_effect_summaries(module));
+                .then(|| compute_object_effect_summaries(module, true));
             let local_object_args = object_effects
                 .as_ref()
                 .map(|effects| collect_local_object_arg_info_with_effects(module, effects));

@@ -287,7 +287,7 @@ impl ObjectAggregateAbi {
         mut recorder: Option<&mut StepRecorder>,
     ) -> Result<(), String> {
         let outputs = self.run_with_synthetic_out_args(module, cleanup, recorder.as_deref_mut())?;
-        let mut facts = ModuleObjectFacts::compute(module).with_outputs(module, &outputs);
+        let mut facts = ModuleObjectFacts::compute(module, true).with_outputs(module, &outputs);
         let kind = (MachinePassKind::ObjLoadStore, StepKind::ObjLoadStore);
         StepRecorder::run_module_pass(recorder.as_deref_mut(), module, kind, || {
             if cleanup && options.object_module_facts {
@@ -299,7 +299,7 @@ impl ObjectAggregateAbi {
                         facts.effects(),
                     );
                 });
-                facts = ModuleObjectFacts::compute(module).with_outputs(module, &outputs);
+                facts = ModuleObjectFacts::compute(module, true).with_outputs(module, &outputs);
             }
         });
         let kind = (MachinePassKind::ObjLower, StepKind::ObjLower);
@@ -333,7 +333,7 @@ impl ObjectAggregateAbi {
                 return None;
             }
 
-            let original_object_effects = compute_object_effect_summaries(module);
+            let original_object_effects = compute_object_effect_summaries(module, true);
             let old_sigs = private_abi::rewrite_declared_signatures(module, &plans);
             shift_synthetic_out_args(&mut synthetic_out_args, &plans);
             for (&func, plan) in &plans {
@@ -380,7 +380,13 @@ impl ObjectAggregateAbi {
                         );
                     }
                 } else {
-                    update_object_effect_scc(module, &scc, &mut object_effects, &mut layout_cache);
+                    update_object_effect_scc(
+                        module,
+                        &scc,
+                        &mut object_effects,
+                        &mut layout_cache,
+                        true,
+                    );
                 }
                 for &func in &scc.funcs {
                     let mut local_args =
@@ -413,7 +419,13 @@ impl ObjectAggregateAbi {
                 }
                 // A move or forwarded output can change a function's formal effects.
                 // Its callers see only the final body, in callee-first SCC order.
-                update_object_effect_scc(module, &scc, &mut object_effects, &mut layout_cache);
+                update_object_effect_scc(
+                    module,
+                    &scc,
+                    &mut object_effects,
+                    &mut layout_cache,
+                    true,
+                );
             }
         });
 
@@ -689,7 +701,7 @@ impl ObjectAggregateAbi {
         let mut folded = SmallVec::<[FoldedReturnRoot; 4]>::new();
         let mut hidden_out_idx = 0usize;
         let mut layout_cache = shape::AggregateLayoutCache::default();
-        let mut snapshot = ProvenanceSnapshot::new(function, Some(object_effects));
+        let mut snapshot = ProvenanceSnapshot::new(function, Some(object_effects), true);
         for (ret_idx, ret_plan) in plan.rets.iter().enumerate() {
             if ret_plan.kind != RetAbiKind::OutObject {
                 continue;
@@ -1210,7 +1222,7 @@ impl ObjectAggregateAbi {
         inst_liveness.compute(function, &cfg, &liveness);
 
         let mut layout_cache = shape::AggregateLayoutCache::default();
-        let mut snapshot = ProvenanceSnapshot::new(function, Some(object_effects));
+        let mut snapshot = ProvenanceSnapshot::new(function, Some(object_effects), true);
         let facts =
             AggregateObjectFacts::for_call_planner(function, &mut layout_cache, &mut snapshot);
         let root_total_leaves = facts
@@ -1227,7 +1239,7 @@ impl ObjectAggregateAbi {
             true,
         );
         let (_, tracked) = facts.into_provenance_and_tracked();
-        let accesses = ObjectAccessFacts::new(function, Some(object_effects));
+        let accesses = ObjectAccessFacts::new(function, Some(object_effects), true);
 
         CallerElisionFacts {
             inst_liveness,
@@ -3573,7 +3585,7 @@ block0:
 
         run_byvalue_arg_abi(&module);
 
-        let object_effects = compute_object_effect_summaries(&module);
+        let object_effects = compute_object_effect_summaries(&module, true);
         let disjoint_ref = lookup_func(&module, "disjoint");
         let disjoint_summary = object_effects
             .get(&disjoint_ref)

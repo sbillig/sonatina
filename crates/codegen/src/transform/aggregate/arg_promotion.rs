@@ -105,7 +105,7 @@ impl ObjectArgPromotion {
         loop {
             // Complete each signature/call cutover before rebuilding any facts.
             func_behavior::analyze_module(module);
-            let object_effects = compute_object_effect_summaries(module);
+            let object_effects = compute_object_effect_summaries(module, true);
             // Promotion can split an exposed signature class and enable a
             // previously blocked output rewrite. Reserve candidate outputs
             // before filtering plans against the current signature classes.

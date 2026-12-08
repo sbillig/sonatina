@@ -251,7 +251,7 @@ block0:
                 .find(|&inst| func.dfg.downcast::<&data::ObjProj>(inst).is_some())
                 .expect("obj.proj should exist");
 
-            let accesses = ObjectAccessFacts::new(func, None);
+            let accesses = ObjectAccessFacts::new(func, None, true);
             let effects = accesses.effects(func, obj_proj, None);
             assert!(
                 effects.reads.is_empty(),
@@ -283,7 +283,7 @@ block0:
         );
 
         let func_ref = lookup_func(&module, "f");
-        let object_effects = super::super::compute_object_effect_summaries(&module);
+        let object_effects = super::super::compute_object_effect_summaries(&module, true);
         module.func_store.view(func_ref, |func| {
             let mut layout_cache = shape::AggregateLayoutCache::default();
             let root_slices = collect_root_slices(func, None, &mut layout_cache);

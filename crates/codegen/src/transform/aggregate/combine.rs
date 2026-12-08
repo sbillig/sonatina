@@ -37,6 +37,7 @@ pub struct AggregateCombine {
     changed: bool,
     replacements: FxHashMap<ValueId, ValueId>,
     layout_cache: shape::AggregateLayoutCache,
+    ignores_noalias: bool,
 }
 
 enum AggregateFieldLookup {
@@ -95,8 +96,9 @@ impl CombineObjectFacts {
         func: &Function,
         object_effects: Option<&ObjectEffectSummaryMap>,
         layout_cache: &mut shape::AggregateLayoutCache,
+        trust_noalias: bool,
     ) -> Self {
-        let accesses = ObjectAccessFacts::new(func, object_effects);
+        let accesses = ObjectAccessFacts::new(func, object_effects, trust_noalias);
         let tracked = accesses.tracked_all(func, layout_cache);
         let effects = accesses.effects_by_inst(func, object_effects);
         Self {
@@ -152,6 +154,13 @@ struct KnownEnumObjectState {
     payloads: SmallVec<[Option<ValueId>; 2]>,
 }
 impl AggregateCombine {
+    /// Without `trust_noalias` no parameter is `noalias`: it overlaps every
+    /// reference that is not an allocation of the function.
+    pub fn trusting_noalias(mut self, trust_noalias: bool) -> Self {
+        self.ignores_noalias = !trust_noalias;
+        self
+    }
+
     pub fn run(&mut self, func: &mut Function) -> bool {
         self.run_with_effects(func, None)
     }
@@ -165,7 +174,12 @@ impl AggregateCombine {
         self.layout_cache.clear();
         func.rebuild_users();
 
-        let mut facts = CombineObjectFacts::compute(func, object_effects, &mut self.layout_cache);
+        let mut facts = CombineObjectFacts::compute(
+            func,
+            object_effects,
+            &mut self.layout_cache,
+            !self.ignores_noalias,
+        );
         loop {
             let mut iter_changed = false;
             self.replacements.clear();
@@ -196,7 +210,12 @@ impl AggregateCombine {
             }
             if iter_changed {
                 func.rebuild_users();
-                facts = CombineObjectFacts::compute(func, object_effects, &mut self.layout_cache);
+                facts = CombineObjectFacts::compute(
+                    func,
+                    object_effects,
+                    &mut self.layout_cache,
+                    !self.ignores_noalias,
+                );
             }
             let removed = remove_dead_local_enum_writes(func, &facts, &mut self.layout_cache);
             if !(iter_changed || removed) {
@@ -205,7 +224,12 @@ impl AggregateCombine {
             self.changed = true;
             func.rebuild_users();
             if removed {
-                facts = CombineObjectFacts::compute(func, object_effects, &mut self.layout_cache);
+                facts = CombineObjectFacts::compute(
+                    func,
+                    object_effects,
+                    &mut self.layout_cache,
+                    !self.ignores_noalias,
+                );
             }
         }
 

@@ -169,9 +169,17 @@ pub struct AggregateScalarize {
     changed: bool,
     dead_pure_cleanup: DeadPureInstCleanup,
     layout_cache: shape::AggregateLayoutCache,
+    ignores_noalias: bool,
 }
 
 impl AggregateScalarize {
+    /// Without `trust_noalias` no parameter is `noalias`: it is no root, and
+    /// overlaps every reference that is not an allocation of the function.
+    pub fn trusting_noalias(mut self, trust_noalias: bool) -> Self {
+        self.ignores_noalias = !trust_noalias;
+        self
+    }
+
     pub fn run(&mut self, func: &mut Function) -> bool {
         self.run_with_local_object_args(func, None, None, None)
     }
@@ -630,14 +638,15 @@ impl AggregateScalarize {
             candidate_roots.push((root_value, root_kind, shape_data));
         }
 
-        let mut object_memory = ObjectMemoryAnalysis::default();
+        let mut object_memory =
+            ObjectMemoryAnalysis::default().trusting_noalias(!self.ignores_noalias);
         if candidate_roots
             .iter()
             .any(|(_, kind, _)| matches!(kind, RootKind::Arg { .. }))
         {
             object_memory.compute(func, local_object_args, object_effects);
         }
-        let mut snapshot = ProvenanceSnapshot::new(func, object_effects);
+        let mut snapshot = ProvenanceSnapshot::new(func, object_effects, !self.ignores_noalias);
         let facts = AggregateFacts::from_root_slices(
             func,
             module,
@@ -3270,7 +3279,7 @@ mod tests {
 
     fn run_scalarize_with_local_args(module: &Module, func_ref: FuncRef) {
         let local_object_args = crate::transform::aggregate::collect_local_object_arg_info(module);
-        let object_effects = compute_object_effect_summaries(module);
+        let object_effects = compute_object_effect_summaries(module, true);
         module.func_store.modify(func_ref, |func| {
             AggregateScalarize::default().run_for_func(
                 func_ref,
@@ -4481,7 +4490,7 @@ block0:
                 let output = args.remove(&0).unwrap();
                 args.insert(1, output);
             }
-            let object_effects = compute_object_effect_summaries(&module);
+            let object_effects = compute_object_effect_summaries(&module, true);
             module.func_store.modify(func_ref, |func| {
                 let mut memory = ObjectMemoryAnalysis::default();
                 memory.compute_with_loaded_value_carriers(func, outputs.get(&func_ref), None);
@@ -4549,7 +4558,7 @@ func private %make(v0.i256) -> objref<@one> {
             &mut local_object_args,
             &synthetic_out_args,
         );
-        let object_effects = compute_object_effect_summaries(&module);
+        let object_effects = compute_object_effect_summaries(&module, true);
         module.func_store.modify(func_ref, |func| {
             AggregateScalarize::default().run_for_func(
                 func_ref,
@@ -4617,7 +4626,7 @@ func private %choose_pair(v0.i1, v1.i256, v2.i256) -> objref<@pair> {
             &mut local_object_args,
             &synthetic_out_args,
         );
-        let object_effects = compute_object_effect_summaries(&module);
+        let object_effects = compute_object_effect_summaries(&module, true);
         module.func_store.modify(func_ref, |func| {
             AggregateScalarize::default().run_for_func(
                 func_ref,
@@ -4663,7 +4672,8 @@ func private %f(v0.objref<@one>, v1.i256) -> i256 {
 "#,
         );
         let func_ref = lookup_func(&module, "f");
-        let object_effects = crate::transform::aggregate::compute_object_effect_summaries(&module);
+        let object_effects =
+            crate::transform::aggregate::compute_object_effect_summaries(&module, true);
         let local_object_args = crate::transform::aggregate::collect_local_object_arg_info(&module);
 
         module.func_store.modify(func_ref, |func| {

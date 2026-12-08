@@ -103,9 +103,17 @@ pub(crate) struct ObjectMemoryAnalysis {
     inst_pre_states: FxHashMap<InstId, MemoryState>,
     block_entry_states: SecondaryMap<BlockId, MemoryState>,
     promote_loaded_values: bool,
+    ignores_noalias: bool,
 }
 
 impl ObjectMemoryAnalysis {
+    /// Without `trust_noalias` no parameter is `noalias`: it is no root, and
+    /// overlaps every reference that is not an allocation of the function.
+    pub(crate) fn trusting_noalias(mut self, trust_noalias: bool) -> Self {
+        self.ignores_noalias = !trust_noalias;
+        self
+    }
+
     pub(crate) fn compute(
         &mut self,
         func: &Function,
@@ -157,7 +165,7 @@ impl ObjectMemoryAnalysis {
         {
             return;
         }
-        let accesses = ObjectAccessFacts::new(func, object_effects);
+        let accesses = ObjectAccessFacts::new(func, object_effects, !self.ignores_noalias);
         let tracked = if let Some(selected) = selected {
             accesses.tracked_for_roots(
                 func,
@@ -208,6 +216,7 @@ impl ObjectMemoryAnalysis {
             tracked,
             &relevant_slices,
             self.promote_loaded_values,
+            !self.ignores_noalias,
         );
         let mut in_states = SecondaryMap::<BlockId, MemoryState>::new();
         let mut out_states = SecondaryMap::<BlockId, MemoryState>::new();
@@ -514,6 +523,7 @@ fn initial_state(
     tracked: &SecondaryMap<ValueId, Option<TrackedObject>>,
     relevant_slices: &FxHashMap<ValueId, Vec<ObjectSlice>>,
     seed_all_arg_roots: bool,
+    trust_noalias: bool,
 ) -> MemoryState {
     let mut state = MemoryState::default();
     if seed_all_arg_roots {
@@ -552,7 +562,8 @@ fn initial_state(
         let local_init = local_object_args
             .and_then(|args| args.get(&idx))
             .and_then(|info| info.init(func, idx));
-        let Some(init) = local_init.or(func.is_noalias_arg(root).then_some(RootInit::LoadLiveIn))
+        let Some(init) = local_init
+            .or((trust_noalias && func.is_noalias_arg(root)).then_some(RootInit::LoadLiveIn))
         else {
             continue;
         };
@@ -1044,7 +1055,7 @@ mod tests {
     }
 
     fn analyzed_read_key(module: &Module, func_name: &str) -> Option<ObjectReadGvnKey> {
-        let object_effects = compute_object_effect_summaries(module);
+        let object_effects = compute_object_effect_summaries(module, true);
         let local_object_args = collect_local_object_arg_info_with_effects(module, &object_effects);
         let func_ref = lookup_func(module, func_name);
 
@@ -1144,7 +1155,7 @@ block0:
         check: impl FnOnce(&Function, &ObjectMemoryAnalysis, &[InstId]),
     ) {
         let module = parse_test_module(source);
-        let summaries = compute_object_effect_summaries(&module);
+        let summaries = compute_object_effect_summaries(&module, true);
         let selected = selected_args
             .iter()
             .map(|&index| (index, LocalObjectArgInfo::Borrowed))
@@ -1324,9 +1335,9 @@ block0:
 }
 "#,
         );
-        let summaries = compute_object_effect_summaries(&module);
+        let summaries = compute_object_effect_summaries(&module, true);
         module.func_store.view(lookup_func(&module, "f"), |func| {
-            let accesses = ObjectAccessFacts::new(func, Some(&summaries));
+            let accesses = ObjectAccessFacts::new(func, Some(&summaries), true);
             let tracked = accesses.tracked_all(func, &mut shape::AggregateLayoutCache::default());
             let relevant_slices = collect_relevant_slices(func, &tracked);
             let insts: Vec<_> = func
@@ -1349,7 +1360,7 @@ block0:
             // Exercise both states directly, without depending on which future
             // profitability or instance rule caused this writer to be disabled.
             for blocked in [false, true] {
-                let mut state = initial_state(func, None, &tracked, &relevant_slices, true);
+                let mut state = initial_state(func, None, &tracked, &relevant_slices, true, true);
                 if blocked {
                     state.blocked_roots.insert(func.arg_values[1]);
                 } else {

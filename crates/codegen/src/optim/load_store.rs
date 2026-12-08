@@ -353,6 +353,7 @@ impl ForwardLog<'_> {
 pub struct LoadStoreSolver {
     /// What the run removed, if it records.
     facts: Option<LoadStoreFacts>,
+    ignores_noalias: bool,
 }
 
 impl LoadStoreSolver {
@@ -360,10 +361,18 @@ impl LoadStoreSolver {
         Self::default()
     }
 
+    /// Without `trust_noalias` no parameter is `noalias`: it overlaps every
+    /// reference that is not an allocation of the function.
+    pub fn trusting_noalias(mut self, trust_noalias: bool) -> Self {
+        self.ignores_noalias = !trust_noalias;
+        self
+    }
+
     /// A solver that records what it removes if `record`.
     pub(crate) fn recording(record: bool) -> Self {
         Self {
             facts: record.then(LoadStoreFacts::default),
+            ..Self::default()
         }
     }
 
@@ -389,7 +398,7 @@ impl LoadStoreSolver {
         let mut changed_any = false;
         let mut analysis = MemoryAccessAnalysis::new();
         // Removing loads and stores leaves object accesses as they are.
-        let objects = RawObjectAccesses::new(func, object_effects);
+        let objects = RawObjectAccesses::new(func, object_effects, !self.ignores_noalias);
 
         loop {
             cfg.compute(func);

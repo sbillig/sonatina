@@ -402,7 +402,11 @@ pub(crate) struct ProvenanceSnapshot<'a> {
 }
 
 impl<'a> ProvenanceSnapshot<'a> {
-    pub(crate) fn new(func: &Function, object_effects: Option<&'a ObjectEffectSummaryMap>) -> Self {
+    pub(crate) fn new(
+        func: &Function,
+        object_effects: Option<&'a ObjectEffectSummaryMap>,
+        trust_noalias: bool,
+    ) -> Self {
         let value_capacity = func.dfg.values.len();
         let single_result_insts = collect_single_result_insts(func);
         let (possible_root_transfers, possible_root_users) =
@@ -412,7 +416,7 @@ impl<'a> ProvenanceSnapshot<'a> {
         cfg.compute(func);
         let reachable = cfg.reachable_blocks();
         Self {
-            aliases: ObjectAliasFacts::new(func, &cfg, object_effects),
+            aliases: ObjectAliasFacts::new(func, &cfg, object_effects, trust_noalias),
             value_capacity,
             single_result_insts,
             possible_root_transfers,
@@ -584,7 +588,7 @@ pub(crate) fn collect_root_provenance(
     layout_cache: &mut shape::AggregateLayoutCache,
     object_effects: Option<&ObjectEffectSummaryMap>,
 ) -> ProvenanceFacts {
-    let mut snapshot = ProvenanceSnapshot::new(func, object_effects);
+    let mut snapshot = ProvenanceSnapshot::new(func, object_effects, true);
     snapshot.collect_root_provenance(func, module, root_slices, layout_cache)
 }
 
@@ -2515,7 +2519,7 @@ mod tests {
         check: impl FnOnce(&Function, &ProvenanceFacts) -> R,
     ) -> R {
         let func_ref = lookup_func(module, "f");
-        let object_effects = compute_object_effect_summaries(module);
+        let object_effects = compute_object_effect_summaries(module, true);
         module.func_store.view(func_ref, |func| {
             let mut layout_cache = shape::AggregateLayoutCache::default();
             let root_slices = collect_root_slices_with_arg_roots(func, &mut layout_cache);
@@ -3495,7 +3499,7 @@ block3:
         );
 
         let func_ref = lookup_func(&module, "f");
-        let object_effects = compute_object_effect_summaries(&module);
+        let object_effects = compute_object_effect_summaries(&module, true);
         module.func_store.view(func_ref, |func| {
             let mut layout_cache = shape::AggregateLayoutCache::default();
             let root_slices = collect_root_slices(func, None, &mut layout_cache);
@@ -3555,7 +3559,7 @@ block0:
         );
 
         let func_ref = lookup_func(&module, "f");
-        let object_effects = compute_object_effect_summaries(&module);
+        let object_effects = compute_object_effect_summaries(&module, true);
         module.func_store.view(func_ref, |func| {
             let mut layout_cache = shape::AggregateLayoutCache::default();
             let root_slices = collect_root_slices(func, None, &mut layout_cache);
@@ -3627,7 +3631,7 @@ block0:
 "#,
         );
 
-        let object_effects = compute_object_effect_summaries(&module);
+        let object_effects = compute_object_effect_summaries(&module, true);
         for name in ["phi_alternative", "borrowed_alternative"] {
             module.func_store.view(lookup_func(&module, name), |func| {
                 let mut layout_cache = shape::AggregateLayoutCache::default();

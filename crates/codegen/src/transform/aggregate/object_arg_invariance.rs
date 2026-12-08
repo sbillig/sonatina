@@ -129,7 +129,8 @@ pub(crate) fn compute_arg_invariance(
             continue;
         }
         module.func_store.view(callee, |func| {
-            let accesses = ObjectAccessFacts::new(func, Some(facts.effects()));
+            let accesses =
+                ObjectAccessFacts::new(func, Some(facts.effects()), facts.trusts_noalias());
             let mut seen = FxHashSet::default();
             for block in func.layout.iter_block() {
                 for inst in func.layout.iter_inst(block) {
@@ -184,7 +185,8 @@ pub(crate) fn compute_arg_invariance(
         module.func_store.view(caller, |func| {
             // One access/memory context per caller, shared by all its sites and
             // candidate slices. Neither analysis consumes certificates.
-            let accesses = ObjectAccessFacts::new(func, Some(facts.effects()));
+            let accesses =
+                ObjectAccessFacts::new(func, Some(facts.effects()), facts.trusts_noalias());
             let mut memory = None;
             for (inst, callee) in sites {
                 let Some(candidates) = candidates.get_mut(&callee) else {
@@ -234,7 +236,8 @@ pub(crate) fn compute_arg_invariance(
                             .is_some()
                     });
                     candidate.entry_valid = candidate.entry_valid && allocation && memory.get_or_insert_with(|| {
-                        let mut memory = ObjectMemoryAnalysis::default();
+                        let mut memory = ObjectMemoryAnalysis::default()
+                            .trusting_noalias(facts.trusts_noalias());
                         memory.compute(func, facts.local_args().get(&caller), Some(facts.effects()));
                         memory
                     }).slice_initialized_before_inst(func, inst, slice);
@@ -302,10 +305,10 @@ mod tests {
             .into_iter()
             .find(|&func| module.ctx.func_sig(func, |sig| sig.name() == "f"))
             .unwrap();
-        let facts = ModuleObjectFacts::compute(&module);
+        let facts = ModuleObjectFacts::compute(&module, true);
         let proofs = compute_arg_invariance(&module, &facts);
         module.func_store.view(callee, |func| {
-            let accesses = ObjectAccessFacts::new(func, Some(facts.effects()));
+            let accesses = ObjectAccessFacts::new(func, Some(facts.effects()), true);
             let (_, slice) = first_argument_read(func, &accesses);
             assert_eq!(
                 proofs
@@ -329,7 +332,7 @@ mod tests {
         assert!(report.is_ok(), "{report}");
         module.func_store.view(callee, |func| {
             let text = FuncWriter::new(callee, func).dump_string();
-            let accesses = ObjectAccessFacts::new(func, None);
+            let accesses = ObjectAccessFacts::new(func, None, true);
             let (read, _) = first_argument_read(func, &accesses);
             let write = func
                 .layout
@@ -461,7 +464,7 @@ block0:
         };
         let callee = lookup("f");
         let caller = lookup("caller");
-        let old_facts = ModuleObjectFacts::compute(&module);
+        let old_facts = ModuleObjectFacts::compute(&module, true);
         let old_proofs = compute_arg_invariance(&module, &old_facts);
         assert!(old_proofs.contains_key(&callee));
         module.func_store.modify(caller, |func| {
@@ -478,7 +481,7 @@ block0:
             func.rebuild_users();
         });
         assert!(verify_module(&module, &config).is_ok());
-        let current_facts = ModuleObjectFacts::compute(&module);
+        let current_facts = ModuleObjectFacts::compute(&module, true);
         let current_proofs = compute_arg_invariance(&module, &current_facts);
         assert!(!current_proofs.contains_key(&callee));
         // There is no override for old_proofs. The pipeline infers its own batch

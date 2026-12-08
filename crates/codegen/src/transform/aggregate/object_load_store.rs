@@ -379,9 +379,17 @@ pub struct ObjectLoadStore {
     changed: bool,
     layout_cache: shape::AggregateLayoutCache,
     dead_pure_cleanup: DeadPureInstCleanup,
+    ignores_noalias: bool,
 }
 
 impl ObjectLoadStore {
+    /// Without `trust_noalias` no parameter is `noalias`: it is no root, and
+    /// overlaps every reference that is not an allocation of the function.
+    pub fn trusting_noalias(mut self, trust_noalias: bool) -> Self {
+        self.ignores_noalias = !trust_noalias;
+        self
+    }
+
     pub fn run(&mut self, func: &mut Function) -> bool {
         self.run_with_module_facts(func, None, None)
     }
@@ -422,7 +430,7 @@ impl ObjectLoadStore {
                 }
                 return self.changed;
             }
-            let accesses = ObjectAccessFacts::new(func, object_effects);
+            let accesses = ObjectAccessFacts::new(func, object_effects, !self.ignores_noalias);
             let tracked = accesses.tracked(func, local_object_args, &mut self.layout_cache);
             let tracked = &tracked;
             let may = accesses.may();
@@ -1006,7 +1014,7 @@ block0:
 "#,
         );
         module.func_store.view(lookup_func(&module, "f"), |func| {
-            let accesses = ObjectAccessFacts::new(func, None);
+            let accesses = ObjectAccessFacts::new(func, None, true);
             let mut roots = func.arg_values[..2].to_vec();
             roots.extend(
                 func.layout
@@ -1158,7 +1166,7 @@ block0:
     }
 
     fn run_with_effects(module: &sonatina_ir::Module, func_ref: FuncRef) {
-        let object_effects = compute_object_effect_summaries(module);
+        let object_effects = compute_object_effect_summaries(module, true);
         let local_object_args = crate::transform::aggregate::collect_local_object_arg_info(module);
         module.func_store.modify(func_ref, |func| {
             ObjectLoadStore::default().run_for_func(
@@ -1196,9 +1204,9 @@ block0:
         );
         let report = verify_module(&module, &VerifierConfig::for_level(VerificationLevel::Full));
         assert!(report.is_ok(), "{report}");
-        let summaries = compute_object_effect_summaries(&module);
+        let summaries = compute_object_effect_summaries(&module, true);
         module.func_store.view(lookup_func(&module, "f"), |func| {
-            let accesses = ObjectAccessFacts::new(func, Some(&summaries));
+            let accesses = ObjectAccessFacts::new(func, Some(&summaries), true);
             let tracked = accesses.tracked_all(func, &mut shape::AggregateLayoutCache::default());
             let insts: Vec<_> = func
                 .layout
@@ -2022,7 +2030,7 @@ block0:
 }
 "#,
         );
-        let object_effects = compute_object_effect_summaries(&module);
+        let object_effects = compute_object_effect_summaries(&module, true);
         let read = object_effects
             .get(&lookup_func(&module, "read"))
             .expect("read has a summary");

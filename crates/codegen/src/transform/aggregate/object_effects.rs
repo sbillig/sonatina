@@ -397,11 +397,20 @@ pub(crate) fn object_effect_scc_order(module: &Module) -> Vec<ObjectEffectScc> {
         .collect()
 }
 
-pub(crate) fn compute_object_effect_summaries(module: &Module) -> ObjectEffectSummaryMap {
+pub(crate) fn compute_object_effect_summaries(
+    module: &Module,
+    trust_noalias: bool,
+) -> ObjectEffectSummaryMap {
     let mut summaries = ObjectEffectSummaryMap::default();
     let mut layout_cache = shape::AggregateLayoutCache::default();
     for scc in object_effect_scc_order(module) {
-        update_object_effect_scc(module, &scc, &mut summaries, &mut layout_cache);
+        update_object_effect_scc(
+            module,
+            &scc,
+            &mut summaries,
+            &mut layout_cache,
+            trust_noalias,
+        );
     }
     summaries
 }
@@ -411,10 +420,12 @@ pub(crate) fn update_object_effect_scc(
     scc: &ObjectEffectScc,
     summaries: &mut ObjectEffectSummaryMap,
     layout_cache: &mut shape::AggregateLayoutCache,
+    trust_noalias: bool,
 ) {
     if !scc.is_cycle {
         for &func in &scc.funcs {
-            let next = compute_summary_for_func(module, func, summaries, layout_cache);
+            let next =
+                compute_summary_for_func(module, func, summaries, layout_cache, trust_noalias);
             summaries.insert(func, next);
         }
         return;
@@ -423,7 +434,8 @@ pub(crate) fn update_object_effect_scc(
     loop {
         let mut changed = false;
         for &func in &scc.funcs {
-            let next = compute_summary_for_func(module, func, summaries, layout_cache);
+            let next =
+                compute_summary_for_func(module, func, summaries, layout_cache, trust_noalias);
             if summaries.get(&func) != Some(&next) {
                 summaries.insert(func, next);
                 changed = true;
@@ -527,6 +539,7 @@ fn compute_summary_for_func(
     func: FuncRef,
     summaries: &ObjectEffectSummaryMap,
     layout_cache: &mut shape::AggregateLayoutCache,
+    trust_noalias: bool,
 ) -> ObjectEffectSummary {
     module.func_store.view(func, |function| {
         let mut summary = ObjectEffectSummary::new(function.ctx(), func, layout_cache);
@@ -567,7 +580,7 @@ fn compute_summary_for_func(
             }
         }
 
-        let mut snapshot = ProvenanceSnapshot::new(function, Some(summaries));
+        let mut snapshot = ProvenanceSnapshot::new(function, Some(summaries), trust_noalias);
         let facts = AggregateFacts::from_root_slices(
             function,
             function.ctx(),
@@ -2138,7 +2151,7 @@ block0:
 "#
             );
             let module = parse_test_module(&source);
-            let summaries = compute_object_effect_summaries(&module);
+            let summaries = compute_object_effect_summaries(&module, true);
             for name in ["leaf", "forward", "external"] {
                 let func = lookup_func(&module, name);
                 let summary = summaries.get(&func).cloned().unwrap_or_else(|| {
@@ -2178,7 +2191,7 @@ block0:
 }
 "#,
         );
-        let summaries = compute_object_effect_summaries(&module);
+        let summaries = compute_object_effect_summaries(&module, true);
         let summary = &summaries[&lookup_func(&module, "grow")];
         // Neither the old buffer passed on nor the new one stored carries a
         // reference to the holder's contents.
@@ -2213,7 +2226,7 @@ block0:
 }}
 "#
             ));
-            let summaries = compute_object_effect_summaries(&module);
+            let summaries = compute_object_effect_summaries(&module, true);
             for name in ["select", "forward"] {
                 let summary = &summaries[&lookup_func(&module, name)];
                 assert!(!summary.arg_effects[0].local_only, "{name}: {build}");
@@ -2243,7 +2256,7 @@ block0:
 }
 "#,
         );
-        let summaries = compute_object_effect_summaries(&module);
+        let summaries = compute_object_effect_summaries(&module, true);
         for name in ["select", "forward"] {
             let summary = &summaries[&lookup_func(&module, name)];
             assert!(!summary.arg_effects[0].local_only, "{name}");
@@ -2355,7 +2368,7 @@ block0:
 }}
 "#
             ));
-            let summaries = compute_object_effect_summaries(&module);
+            let summaries = compute_object_effect_summaries(&module, true);
             let effect = &summaries[&lookup_func(&module, "f")].arg_effects[0];
             assert_eq!(effect.escapes, escapes, "{name}");
             assert_eq!(effect.local_only, !escapes, "{name}");
@@ -2386,7 +2399,7 @@ block0:
         );
 
         let caller = lookup_func(&module, "caller");
-        let summary = compute_object_effect_summaries(&module)
+        let summary = compute_object_effect_summaries(&module, true)
             .remove(&caller)
             .expect("caller summary should exist");
 
@@ -2419,7 +2432,7 @@ block0:
         );
 
         let caller = lookup_func(&module, "caller");
-        let summary = compute_object_effect_summaries(&module)
+        let summary = compute_object_effect_summaries(&module, true)
             .remove(&caller)
             .expect("caller summary should exist");
 
@@ -2449,7 +2462,7 @@ block0:
 "#,
         );
 
-        let summaries = compute_object_effect_summaries(&module);
+        let summaries = compute_object_effect_summaries(&module, true);
         for name in ["a", "b"] {
             let func = lookup_func(&module, name);
             let summary = summaries
@@ -2483,7 +2496,7 @@ block0:
         );
 
         let func_ref = lookup_func(&module, "make_view");
-        let summary = compute_object_effect_summaries(&module)
+        let summary = compute_object_effect_summaries(&module, true)
             .remove(&func_ref)
             .expect("summary should exist");
 
@@ -2528,7 +2541,7 @@ block3:
         );
 
         let func_ref = lookup_func(&module, "read_maybe");
-        let summary = compute_object_effect_summaries(&module)
+        let summary = compute_object_effect_summaries(&module, true)
             .remove(&func_ref)
             .expect("summary should exist");
 
@@ -2569,7 +2582,7 @@ block3:
         );
 
         let func_ref = lookup_func(&module, "write_maybe");
-        let summary = compute_object_effect_summaries(&module)
+        let summary = compute_object_effect_summaries(&module, true)
             .remove(&func_ref)
             .expect("summary should exist");
 
@@ -2605,7 +2618,7 @@ block0:
         );
 
         let func_ref = lookup_func(&module, "mid");
-        let summary = compute_object_effect_summaries(&module)
+        let summary = compute_object_effect_summaries(&module, true)
             .remove(&func_ref)
             .expect("summary should exist");
         assert!(
@@ -2667,7 +2680,7 @@ block0:
 "#,
         );
 
-        let summaries = compute_object_effect_summaries(&module);
+        let summaries = compute_object_effect_summaries(&module, true);
         let summary = |name| &summaries[&lookup_func(&module, name)];
         assert!(has_arg_capture(summary("link_then_fill"), 0, 0, 1, 1, 0, 1));
         assert!(has_return_capture(
@@ -2752,7 +2765,7 @@ block0:
 "#,
         );
 
-        let summaries = compute_object_effect_summaries(&module);
+        let summaries = compute_object_effect_summaries(&module, true);
         let summary = |name| &summaries[&lookup_func(&module, name)];
         assert!(has_arg_capture(summary("copy_slot"), 1, 0, 1, 0, 0, 1));
         assert!(has_arg_capture(
@@ -2820,7 +2833,7 @@ block3:
         );
 
         let func_ref = lookup_func(&module, "read_two_calls");
-        let summary = compute_object_effect_summaries(&module)
+        let summary = compute_object_effect_summaries(&module, true)
             .remove(&func_ref)
             .expect("summary should exist");
 
@@ -2874,7 +2887,7 @@ block3:
         );
 
         let func_ref = lookup_func(&module, "read_preserved");
-        let summary = compute_object_effect_summaries(&module)
+        let summary = compute_object_effect_summaries(&module, true)
             .remove(&func_ref)
             .expect("summary should exist");
 
@@ -2930,7 +2943,7 @@ block3:
         );
 
         let func_ref = lookup_func(&module, "read_preserved");
-        let summary = compute_object_effect_summaries(&module)
+        let summary = compute_object_effect_summaries(&module, true)
             .remove(&func_ref)
             .expect("summary should exist");
 
@@ -2979,7 +2992,7 @@ block3:
         );
 
         let func_ref = lookup_func(&module, "read_preserved");
-        let summary = compute_object_effect_summaries(&module)
+        let summary = compute_object_effect_summaries(&module, true)
             .remove(&func_ref)
             .expect("summary should exist");
 
@@ -3024,7 +3037,7 @@ block3:
         );
 
         let func_ref = lookup_func(&module, "branch_read");
-        let summary = compute_object_effect_summaries(&module)
+        let summary = compute_object_effect_summaries(&module, true)
             .remove(&func_ref)
             .expect("summary should exist");
         assert!(
@@ -3065,7 +3078,7 @@ block0:
         );
 
         let func_ref = lookup_func(&module, "caller");
-        let summary = compute_object_effect_summaries(&module)
+        let summary = compute_object_effect_summaries(&module, true)
             .remove(&func_ref)
             .expect("summary should exist");
         assert!(
@@ -3111,7 +3124,7 @@ block3:
         );
 
         let func_ref = lookup_func(&module, "mid");
-        let summary = compute_object_effect_summaries(&module)
+        let summary = compute_object_effect_summaries(&module, true)
             .remove(&func_ref)
             .expect("summary should exist");
         assert!(
@@ -3141,7 +3154,7 @@ block0:
         );
 
         let func_ref = lookup_func(&module, "take");
-        let summary = compute_object_effect_summaries(&module)
+        let summary = compute_object_effect_summaries(&module, true)
             .remove(&func_ref)
             .expect("summary should exist");
 
@@ -3179,7 +3192,7 @@ block0:
         );
 
         let func_ref = lookup_func(&module, "mid");
-        let summary = compute_object_effect_summaries(&module)
+        let summary = compute_object_effect_summaries(&module, true)
             .remove(&func_ref)
             .expect("summary should exist");
 
@@ -3212,7 +3225,7 @@ block1:
         );
 
         let func_ref = lookup_func(&module, "f");
-        let summary = compute_object_effect_summaries(&module)
+        let summary = compute_object_effect_summaries(&module, true)
             .remove(&func_ref)
             .expect("summary should exist");
 
@@ -3256,7 +3269,7 @@ block0:
         );
 
         let func_ref = lookup_func(&module, "wrap");
-        let summary = compute_object_effect_summaries(&module)
+        let summary = compute_object_effect_summaries(&module, true)
             .remove(&func_ref)
             .expect("summary should exist");
 
@@ -3308,7 +3321,7 @@ block3:
         );
 
         let func_ref = lookup_func(&module, "pick");
-        let summary = compute_object_effect_summaries(&module)
+        let summary = compute_object_effect_summaries(&module, true)
             .remove(&func_ref)
             .expect("summary should exist");
 
@@ -3351,7 +3364,7 @@ block3:
         );
 
         let func_ref = lookup_func(&module, "pick");
-        let summary = compute_object_effect_summaries(&module)
+        let summary = compute_object_effect_summaries(&module, true)
             .remove(&func_ref)
             .expect("summary should exist");
 
@@ -3387,7 +3400,7 @@ block3:
         );
 
         let func_ref = lookup_func(&module, "pick");
-        let summary = compute_object_effect_summaries(&module)
+        let summary = compute_object_effect_summaries(&module, true)
             .remove(&func_ref)
             .expect("summary should exist");
 
@@ -3429,7 +3442,7 @@ block3:
         );
 
         let func_ref = lookup_func(&module, "pick");
-        let summary = compute_object_effect_summaries(&module)
+        let summary = compute_object_effect_summaries(&module, true)
             .remove(&func_ref)
             .expect("summary should exist");
 
@@ -3477,7 +3490,7 @@ block3:
         );
 
         let func_ref = lookup_func(&module, "pick");
-        let summary = compute_object_effect_summaries(&module)
+        let summary = compute_object_effect_summaries(&module, true)
             .remove(&func_ref)
             .expect("summary should exist");
 
@@ -3539,7 +3552,7 @@ block0:
         );
 
         let func_ref = lookup_func(&module, "sum_last4");
-        let summary = compute_object_effect_summaries(&module)
+        let summary = compute_object_effect_summaries(&module, true)
             .remove(&func_ref)
             .expect("summary should exist");
 

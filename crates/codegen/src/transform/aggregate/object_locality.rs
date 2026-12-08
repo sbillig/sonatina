@@ -115,7 +115,7 @@ const MAX_PATH_STEPS: usize = 16;
 
 // This walks the full module and must run before any `func_store.modify(...)` loop.
 pub(crate) fn collect_local_object_arg_info(module: &Module) -> LocalObjectArgMap {
-    let object_effects = compute_object_effect_summaries(module);
+    let object_effects = compute_object_effect_summaries(module, true);
     collect_local_object_arg_info_with_effects(module, &object_effects)
 }
 
@@ -1151,7 +1151,7 @@ block0:
 }}
 "#
                 ));
-                let effects = compute_object_effect_summaries(&module);
+                let effects = compute_object_effect_summaries(&module, true);
                 let local_args = collect_local_object_arg_info_with_effects(&module, &effects);
                 let probe = lookup_func(&module, "probe");
                 module.func_store.view(probe, |function| {

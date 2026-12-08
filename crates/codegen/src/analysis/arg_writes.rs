@@ -20,7 +20,7 @@ pub struct ArgWrites {
 
 impl ArgWrites {
     pub fn new(module: &Module) -> Self {
-        let summaries = compute_object_effect_summaries(module);
+        let summaries = compute_object_effect_summaries(module, true);
         let by_func = module
             .funcs()
             .into_iter()

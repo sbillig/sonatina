@@ -41,11 +41,14 @@ pub(crate) struct ObjectAliasFacts {
 }
 
 impl ObjectAliasFacts {
-    /// `cfg` must be computed from `func`.
+    /// `cfg` must be computed from `func`. Without `trust_noalias` no
+    /// parameter is `noalias`: it overlaps every root but an allocation of
+    /// `func`.
     pub(crate) fn new(
         func: &Function,
         cfg: &ControlFlowGraph,
         effects: Option<&ObjectEffectSummaryMap>,
+        trust_noalias: bool,
     ) -> Self {
         let mut origins = FxHashMap::default();
         let mut payloads = FxHashMap::default();
@@ -63,7 +66,7 @@ impl ObjectAliasFacts {
         for &arg in &func.arg_values {
             record_payloads(arg);
             if func.dfg.value_ty(arg).is_obj_ref(func.ctx()) {
-                let noalias = func.is_noalias_arg(arg);
+                let noalias = trust_noalias && func.is_noalias_arg(arg);
                 origins.insert(arg, ObjectOrigin::Incoming { noalias });
             }
         }
@@ -204,7 +207,7 @@ mod tests {
         let module = parse_module(source).unwrap().module;
         let report = verify_module(&module, &VerifierConfig::for_level(VerificationLevel::Full));
         assert!(report.is_ok(), "{report}");
-        let effects = compute_object_effect_summaries(&module);
+        let effects = compute_object_effect_summaries(&module, true);
         let f = module
             .funcs()
             .into_iter()
@@ -213,8 +216,8 @@ mod tests {
         module.func_store.view(f, |func| {
             let mut cfg = ControlFlowGraph::new();
             cfg.compute(func);
-            let aliases = ObjectAliasFacts::new(func, &cfg, Some(&effects));
-            let mut snapshot = ProvenanceSnapshot::new(func, Some(&effects));
+            let aliases = ObjectAliasFacts::new(func, &cfg, Some(&effects), true);
+            let mut snapshot = ProvenanceSnapshot::new(func, Some(&effects), true);
             let facts = AggregateFacts::for_all_objref_args(
                 func,
                 &mut AggregateLayoutCache::default(),

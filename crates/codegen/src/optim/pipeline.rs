@@ -1081,7 +1081,7 @@ fn run_module_pass(
     if pass.needs_object_facts() {
         round_facts
             .objects
-            .get_or_insert_with(|| ModuleObjectFacts::compute(module));
+            .get_or_insert_with(|| ModuleObjectFacts::compute(module, true));
     }
     let object_effects = round_facts.objects.as_ref().map(ModuleObjectFacts::effects);
     let local_object_args = round_facts

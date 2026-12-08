@@ -25,7 +25,7 @@ use crate::{
 /// instance that is still live when its allocation runs again. References
 /// with unknown provenance are trusted.
 pub fn check_frame_lifetimes(module: &Module) -> Result<(), String> {
-    let effects = compute_object_effect_summaries(module);
+    let effects = compute_object_effect_summaries(module, true);
     for func in module.funcs() {
         let sig = module.ctx.get_sig(func).expect("function signature exists");
         if sig.linkage().is_external() {
@@ -41,7 +41,7 @@ pub fn check_frame_lifetimes(module: &Module) -> Result<(), String> {
 
 fn check_function(function: &Function, effects: &ObjectEffectSummaryMap) -> Result<(), String> {
     let mut layout_cache = shape::AggregateLayoutCache::default();
-    let mut snapshot = ProvenanceSnapshot::new(function, Some(effects));
+    let mut snapshot = ProvenanceSnapshot::new(function, Some(effects), true);
     let facts = AggregateFacts::for_all_objref_args(function, &mut layout_cache, &mut snapshot);
     let is_allocation = |root: ValueId| {
         function
@@ -260,7 +260,7 @@ block0:
 "#,
         );
         check_frame_lifetimes(&module).unwrap();
-        let effects = compute_object_effect_summaries(&module);
+        let effects = compute_object_effect_summaries(&module, true);
         for func in module.funcs() {
             let effect = &effects[&func];
             assert_eq!(
@@ -273,7 +273,7 @@ block0:
             assert!(!effect.arg_effects[2].local_only);
             module.func_store.view(func, |function| {
                 let mut cache = shape::AggregateLayoutCache::default();
-                let mut snapshot = ProvenanceSnapshot::new(function, Some(&effects));
+                let mut snapshot = ProvenanceSnapshot::new(function, Some(&effects), true);
                 let facts =
                     AggregateFacts::for_all_objref_args(function, &mut cache, &mut snapshot);
                 for block in function.layout.iter_block() {

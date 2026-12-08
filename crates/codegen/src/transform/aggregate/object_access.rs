@@ -97,7 +97,11 @@ pub(crate) struct RawObjectAccesses {
 }
 
 impl RawObjectAccesses {
-    pub(crate) fn new(func: &Function, summaries: Option<&ObjectEffectSummaryMap>) -> Self {
+    pub(crate) fn new(
+        func: &Function,
+        summaries: Option<&ObjectEffectSummaryMap>,
+        trust_noalias: bool,
+    ) -> Self {
         let mut this = Self::default();
         // A raw instruction's own accesses are already memory accesses; only
         // object instructions and calls access objects that raw analysis
@@ -118,7 +122,7 @@ impl RawObjectAccesses {
         if insts.is_empty() {
             return this;
         }
-        let facts = ObjectAccessFacts::new(func, summaries);
+        let facts = ObjectAccessFacts::new(func, summaries, trust_noalias);
         // Raw accesses reach an `alloca` through its address whether or not
         // anything exposes it, and raw analysis has no location for some part
         // of an allocation, so a view of one may access any memory.
@@ -316,9 +320,13 @@ impl ObjectAccessFacts {
         self.facts.may()
     }
 
-    pub(crate) fn new(func: &Function, summaries: Option<&ObjectEffectSummaryMap>) -> Self {
+    pub(crate) fn new(
+        func: &Function,
+        summaries: Option<&ObjectEffectSummaryMap>,
+        trust_noalias: bool,
+    ) -> Self {
         let mut cache = AggregateLayoutCache::default();
-        let mut snapshot = ProvenanceSnapshot::new(func, summaries);
+        let mut snapshot = ProvenanceSnapshot::new(func, summaries, trust_noalias);
         let facts = AggregateFacts::for_accesses(func, &mut cache, &mut snapshot);
         let (aliases, ..) = snapshot.into_parts();
         let reachability = ObjectReachability::new(func, summaries, aliases, facts.may());
@@ -713,7 +721,7 @@ mod tests {
         let module = parse_module(source).unwrap().module;
         let report = verify_module(&module, &VerifierConfig::for_level(VerificationLevel::Full));
         assert!(report.is_ok(), "{report}");
-        let summaries = compute_object_effect_summaries(&module);
+        let summaries = compute_object_effect_summaries(&module, true);
         let f = module
             .funcs()
             .into_iter()
@@ -722,7 +730,7 @@ mod tests {
         module.func_store.view(f, |func| {
             test(
                 func,
-                &ObjectAccessFacts::new(func, Some(&summaries)),
+                &ObjectAccessFacts::new(func, Some(&summaries), true),
                 &summaries,
             )
         });

@@ -131,7 +131,7 @@ block3:
 "#,
         ));
         module.func_store.view(lookup(&module, "f"), |func| {
-            let mut snapshot = ProvenanceSnapshot::new(func, None);
+            let mut snapshot = ProvenanceSnapshot::new(func, None, true);
             let facts = AggregateFacts::for_all_objref_args(
                 func,
                 &mut AggregateLayoutCache::default(),
@@ -182,7 +182,7 @@ block3:
 "#,
     );
     module.func_store.view(lookup(&module, "f"), |func| {
-        let mut snapshot = ProvenanceSnapshot::new(func, None);
+        let mut snapshot = ProvenanceSnapshot::new(func, None, true);
         let mut cache = AggregateLayoutCache::default();
         let all = AggregateFacts::for_all_objref_args(func, &mut cache, &mut snapshot);
         let mut roots = all.root_slices().clone();
@@ -226,7 +226,7 @@ block0:
 }}
 "#,
         ));
-        let summaries = compute_object_effect_summaries(&module);
+        let summaries = compute_object_effect_summaries(&module, true);
         assert_eq!(
             summaries[&lookup(&module, "f")].ret_effect,
             expected,
@@ -264,7 +264,7 @@ block0:
 }}
 "#,
         ));
-        let summaries = compute_object_effect_summaries(&module);
+        let summaries = compute_object_effect_summaries(&module, true);
         assert_eq!(
             summaries[&lookup(&module, "f")].ret_effect,
             ObjectReturnEffect::DerivedFromArg { index: 0 },
@@ -292,7 +292,7 @@ block0:
 }
 "#,
     );
-    let summaries = compute_object_effect_summaries(&module);
+    let summaries = compute_object_effect_summaries(&module, true);
     assert_eq!(
         summaries[&lookup(&module, "f")].ret_effect,
         ObjectReturnEffect::Unknown
@@ -318,7 +318,7 @@ block0:
 }}
 "#
         ));
-        let summaries = compute_object_effect_summaries(&module);
+        let summaries = compute_object_effect_summaries(&module, true);
         assert_eq!(
             summaries[&lookup(&module, "f")].ret_effect,
             ObjectReturnEffect::Unknown,
@@ -343,7 +343,7 @@ block0:
 }
 "#,
     );
-    let summaries = compute_object_effect_summaries(&module);
+    let summaries = compute_object_effect_summaries(&module, true);
     assert_eq!(
         summaries[&lookup(&module, "f")].ret_effect,
         ObjectReturnEffect::Unknown
@@ -372,7 +372,7 @@ block0:
 }
 "#,
     );
-    let summaries = compute_object_effect_summaries(&module);
+    let summaries = compute_object_effect_summaries(&module, true);
     assert_eq!(
         summaries[&lookup(&module, "f")].ret_effect,
         ObjectReturnEffect::Unknown
@@ -394,7 +394,7 @@ block0:
 }
 "#,
     );
-    let summaries = compute_object_effect_summaries(&module);
+    let summaries = compute_object_effect_summaries(&module, true);
     assert_eq!(
         summaries[&lookup(&module, "f")].ret_effect,
         ObjectReturnEffect::DerivedFromArg { index: 2 }
@@ -423,7 +423,7 @@ block0:
 }}
 "#
         ));
-        let summaries = compute_object_effect_summaries(&module);
+        let summaries = compute_object_effect_summaries(&module, true);
         assert_eq!(
             summaries[&lookup(&module, "f")].ret_effect,
             ObjectReturnEffect::DerivedFromArg { index: 1 },
@@ -473,7 +473,7 @@ block2:
 }
 "#,
     );
-    let summaries = compute_object_effect_summaries(&module);
+    let summaries = compute_object_effect_summaries(&module, true);
     for name in ["wrapper", "forward", "recursive"] {
         let summary = &summaries[&lookup(&module, name)];
         assert!(summary.non_arg.external.reads, "{name}");
@@ -516,7 +516,7 @@ block0:
 }
 "#,
     );
-    let summaries = compute_object_effect_summaries(&module);
+    let summaries = compute_object_effect_summaries(&module, true);
     for name in ["nested", "direct"] {
         let summary = &summaries[&lookup(&module, name)];
         assert!(summary.non_arg.unknown.reads, "{name}");
@@ -551,7 +551,7 @@ block0:
 }
 "#,
     );
-    let summaries = compute_object_effect_summaries(&module);
+    let summaries = compute_object_effect_summaries(&module, true);
     let memory = &summaries[&lookup(&module, "memory")].non_arg;
     assert!(memory.external.reads && memory.external.writes);
     assert!(!memory.unknown.reads && !memory.unknown.writes);
@@ -585,7 +585,7 @@ block0:
 }
 "#,
     );
-    let summaries = compute_object_effect_summaries(&module);
+    let summaries = compute_object_effect_summaries(&module, true);
     for name in ["direct", "indirect"] {
         let summary = &summaries[&lookup(&module, name)];
         assert!(summary.non_arg.unknown.publishes, "{name}");
@@ -611,7 +611,7 @@ block0:
 }
 "#,
     );
-    let summaries = compute_object_effect_summaries(&module);
+    let summaries = compute_object_effect_summaries(&module, true);
     let summary = &summaries[&lookup(&module, "initialize")];
     assert_eq!(summary.non_arg, NonArgObjectEffects::default());
     let writes = summary.arg_effects[0].writes.exact_leaves().unwrap();
@@ -741,7 +741,7 @@ block0:
 }
 "#,
     );
-    let summaries = compute_object_effect_summaries(&module);
+    let summaries = compute_object_effect_summaries(&module, true);
     let summary = |name| &summaries[&lookup(&module, name)];
     for name in ["stored", "linked", "forwarded", "leaked", "payload"] {
         assert_eq!(
@@ -847,7 +847,7 @@ block0:
 }
 "#,
     );
-    let effects = compute_object_effect_summaries(&module);
+    let effects = compute_object_effect_summaries(&module, true);
     let local = collect_local_object_arg_info_with_effects(&module, &effects);
     let f = lookup(&module, "f");
     module.func_store.view(f, |func| {
@@ -988,7 +988,7 @@ block0:
 }
 "#,
     );
-    let effects = compute_object_effect_summaries(&module);
+    let effects = compute_object_effect_summaries(&module, true);
     let summary = &effects[&lookup(&module, "f")];
     for source in [1, 2] {
         assert!(
@@ -1017,7 +1017,7 @@ block0:
     );
     let f = lookup(&module, "f");
     module.func_store.view(f, |func| {
-        let mut snapshot = ProvenanceSnapshot::new(func, None);
+        let mut snapshot = ProvenanceSnapshot::new(func, None, true);
         let facts = AggregateFacts::for_all_objref_args(
             func,
             &mut AggregateLayoutCache::default(),
@@ -1057,7 +1057,7 @@ block0:
 }}
 "#
         ));
-        let effects = compute_object_effect_summaries(&module);
+        let effects = compute_object_effect_summaries(&module, true);
         let summary = &effects[&lookup(&module, "f")];
         assert!(
             summary.captures.iter().any(|capture| capture.src_arg == 1),
@@ -1085,7 +1085,7 @@ block2:
     );
     let f = lookup(&module, "f");
     module.func_store.view(f, |func| {
-        let mut snapshot = ProvenanceSnapshot::new(func, None);
+        let mut snapshot = ProvenanceSnapshot::new(func, None, true);
         let facts = AggregateFacts::for_all_objref_args(
             func,
             &mut AggregateLayoutCache::default(),

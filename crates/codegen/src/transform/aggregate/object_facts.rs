@@ -14,15 +14,19 @@ use super::{
 pub(crate) struct ModuleObjectFacts {
     effects: ObjectEffectSummaryMap,
     local_args: LocalObjectArgMap,
+    trusts_noalias: bool,
 }
 
 impl ModuleObjectFacts {
-    pub(crate) fn compute(module: &Module) -> Self {
-        let effects = compute_object_effect_summaries(module);
+    /// Without `trust_noalias` no parameter is `noalias` in the effects, nor
+    /// in the analyses that read these facts.
+    pub(crate) fn compute(module: &Module, trust_noalias: bool) -> Self {
+        let effects = compute_object_effect_summaries(module, trust_noalias);
         let local_args = collect_local_object_arg_info_with_effects(module, &effects);
         Self {
             effects,
             local_args,
+            trusts_noalias: trust_noalias,
         }
     }
 
@@ -39,5 +43,9 @@ impl ModuleObjectFacts {
 
     pub(crate) fn local_args(&self) -> &LocalObjectArgMap {
         &self.local_args
+    }
+
+    pub(crate) fn trusts_noalias(&self) -> bool {
+        self.trusts_noalias
     }
 }
