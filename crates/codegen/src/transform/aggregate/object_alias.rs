@@ -228,6 +228,41 @@ mod tests {
     }
 
     #[test]
+    fn noalias_parameters_overlap_nothing_only_if_trusted() {
+        let module = parse_module(
+            r#"
+target = "evm-ethereum-osaka"
+func private %f(noalias v0.objref<i256>, v1.objref<i256>) {
+block0:
+    v2.objref<i256> = obj.alloc i256;
+    return;
+}
+"#,
+        )
+        .unwrap()
+        .module;
+        let f = module.funcs()[0];
+        module.func_store.view(f, |func| {
+            let mut cfg = ControlFlowGraph::new();
+            cfg.compute(func);
+            let noalias = RootValue::new(func.arg_values[0]);
+            let other = RootValue::new(func.arg_values[1]);
+            let fresh = RootValue::new(
+                func.dfg
+                    .inst_result(func.layout.iter_all_insts().next().unwrap())
+                    .unwrap(),
+            );
+            for trust_noalias in [true, false] {
+                let aliases = ObjectAliasFacts::new(func, &cfg, None, trust_noalias);
+                assert_eq!(aliases.is_noalias(noalias), trust_noalias);
+                assert_eq!(aliases.roots_may_overlap(noalias, other), !trust_noalias);
+                assert!(!aliases.roots_may_overlap(noalias, fresh));
+                assert!(!aliases.roots_may_overlap(other, fresh));
+            }
+        });
+    }
+
+    #[test]
     fn incoming_coordinates_fresh_identity_and_directional_coverage() {
         check(
             r#"

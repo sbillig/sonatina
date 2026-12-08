@@ -350,3 +350,16 @@ fn limits_demanded_fields_instead_of_root_size() {
         }
     }
 }
+
+#[test]
+fn moves_late_reads_of_noalias_readonly_arguments_only_if_noalias_is_trusted() {
+    for body in LATE_READS {
+        for trust_noalias in [true, false] {
+            let module = checked(&marked_sum("noalias readonly", body));
+            let stats = ObjectArgPromotion::default()
+                .trusting_noalias(trust_noalias)
+                .run(&module);
+            assert_eq!(stats.promoted_args, usize::from(trust_noalias), "{body}");
+        }
+    }
+}

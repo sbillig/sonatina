@@ -249,6 +249,9 @@ struct Score {
 #[derive(Default)]
 pub struct ObjectAggregateAbi {
     cfg: ObjectAggregateAbiConfig,
+    /// No parameter is `noalias` for the analyses of the lowering. Set by
+    /// `lower_to_memory` from its options.
+    ignores_noalias: bool,
 }
 
 pub type ObjectByValueArgAbi = ObjectAggregateAbi;
@@ -256,7 +259,10 @@ pub type ObjectByValueArgAbiConfig = ObjectAggregateAbiConfig;
 
 impl ObjectAggregateAbi {
     pub fn new(cfg: ObjectAggregateAbiConfig) -> Self {
-        Self { cfg }
+        Self {
+            cfg,
+            ignores_noalias: false,
+        }
     }
 
     pub fn run(&mut self, module: &Module) -> bool {
@@ -286,20 +292,20 @@ impl ObjectAggregateAbi {
         options: PassOptions,
         mut recorder: Option<&mut StepRecorder>,
     ) -> Result<(), String> {
+        self.ignores_noalias = !options.object_noalias_roots;
         let outputs = self.run_with_synthetic_out_args(module, cleanup, recorder.as_deref_mut())?;
-        let mut facts = ModuleObjectFacts::compute(module, true).with_outputs(module, &outputs);
+        let mut facts = ModuleObjectFacts::compute(module, options.object_noalias_roots)
+            .with_outputs(module, &outputs);
         let kind = (MachinePassKind::ObjLoadStore, StepKind::ObjLoadStore);
         StepRecorder::run_module_pass(recorder.as_deref_mut(), module, kind, || {
             if cleanup && options.object_module_facts {
                 module.func_store.par_for_each(|func_ref, func| {
-                    ObjectLoadStore::default().run_for_func(
-                        func_ref,
-                        func,
-                        facts.local_args(),
-                        facts.effects(),
-                    );
+                    ObjectLoadStore::default()
+                        .trusting_noalias(options.object_noalias_roots)
+                        .run_for_func(func_ref, func, facts.local_args(), facts.effects());
                 });
-                facts = ModuleObjectFacts::compute(module, true).with_outputs(module, &outputs);
+                facts = ModuleObjectFacts::compute(module, options.object_noalias_roots)
+                    .with_outputs(module, &outputs);
             }
         });
         let kind = (MachinePassKind::ObjLower, StepKind::ObjLower);
@@ -322,7 +328,8 @@ impl ObjectAggregateAbi {
         let kind = (MachinePassKind::ObjOutParam, StepKind::ObjOutParam);
         let mut synthetic_out_args =
             StepRecorder::run_module_pass(recorder.as_deref_mut(), module, kind, || {
-                super::object_abi::ObjectReturnOutParam.run_with_synthetic_out_args(module)
+                super::object_abi::ObjectReturnOutParam
+                    .run_with_synthetic_out_args(module, !self.ignores_noalias)
             });
         let mut plans = self.collect_plans(module)?;
         private_abi::retain_higher_order_safe_plans(module, &mut plans);
@@ -333,7 +340,8 @@ impl ObjectAggregateAbi {
                 return None;
             }
 
-            let original_object_effects = compute_object_effect_summaries(module, true);
+            let original_object_effects =
+                compute_object_effect_summaries(module, !self.ignores_noalias);
             let old_sigs = private_abi::rewrite_declared_signatures(module, &plans);
             shift_synthetic_out_args(&mut synthetic_out_args, &plans);
             for (&func, plan) in &plans {
@@ -385,7 +393,7 @@ impl ObjectAggregateAbi {
                         &scc,
                         &mut object_effects,
                         &mut layout_cache,
-                        true,
+                        !self.ignores_noalias,
                     );
                 }
                 for &func in &scc.funcs {
@@ -424,7 +432,7 @@ impl ObjectAggregateAbi {
                     &scc,
                     &mut object_effects,
                     &mut layout_cache,
-                    true,
+                    !self.ignores_noalias,
                 );
             }
         });
@@ -701,7 +709,8 @@ impl ObjectAggregateAbi {
         let mut folded = SmallVec::<[FoldedReturnRoot; 4]>::new();
         let mut hidden_out_idx = 0usize;
         let mut layout_cache = shape::AggregateLayoutCache::default();
-        let mut snapshot = ProvenanceSnapshot::new(function, Some(object_effects), true);
+        let mut snapshot =
+            ProvenanceSnapshot::new(function, Some(object_effects), !self.ignores_noalias);
         for (ret_idx, ret_plan) in plan.rets.iter().enumerate() {
             if ret_plan.kind != RetAbiKind::OutObject {
                 continue;
@@ -937,7 +946,8 @@ impl ObjectAggregateAbi {
             return;
         }
         let local_object_args = hidden_out_local_object_args(function, plan.hidden_out_tys.len());
-        let mut object_memory = ObjectMemoryAnalysis::default();
+        let mut object_memory =
+            ObjectMemoryAnalysis::default().trusting_noalias(!self.ignores_noalias);
         object_memory.compute_with_loaded_value_carriers(function, Some(&local_object_args), None);
         let blocks: Vec<_> = function.layout.iter_block().collect();
         for block in blocks {
@@ -1222,7 +1232,8 @@ impl ObjectAggregateAbi {
         inst_liveness.compute(function, &cfg, &liveness);
 
         let mut layout_cache = shape::AggregateLayoutCache::default();
-        let mut snapshot = ProvenanceSnapshot::new(function, Some(object_effects), true);
+        let mut snapshot =
+            ProvenanceSnapshot::new(function, Some(object_effects), !self.ignores_noalias);
         let facts =
             AggregateObjectFacts::for_call_planner(function, &mut layout_cache, &mut snapshot);
         let root_total_leaves = facts
@@ -1230,7 +1241,8 @@ impl ObjectAggregateAbi {
             .iter()
             .map(|(&root, slice)| (root, slice.leaf_count))
             .collect();
-        let mut object_memory = ObjectMemoryAnalysis::default();
+        let mut object_memory =
+            ObjectMemoryAnalysis::default().trusting_noalias(!self.ignores_noalias);
         object_memory.compute_with_facts(
             function,
             local_object_args,
@@ -1239,7 +1251,8 @@ impl ObjectAggregateAbi {
             true,
         );
         let (_, tracked) = facts.into_provenance_and_tracked();
-        let accesses = ObjectAccessFacts::new(function, Some(object_effects), true);
+        let accesses =
+            ObjectAccessFacts::new(function, Some(object_effects), !self.ignores_noalias);
 
         CallerElisionFacts {
             inst_liveness,

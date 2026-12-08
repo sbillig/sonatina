@@ -187,6 +187,17 @@ pub struct PassOptions {
     /// nothing between them may write it. Without this every object read gets
     /// a class of its own, as a call does without `gvn_merges_calls`.
     pub gvn_merges_object_reads: bool,
+    /// A parameter marked `noalias` is a root of the object memory: no other
+    /// reference of the function reaches its object during the call, so a
+    /// write through another reference or a call cannot change it, and it
+    /// starts with the contents its caller holds. Every pass that tracks
+    /// objects reads this: `object_load_store`, `load_store`, `licm`, `gvn`,
+    /// `aggregate_combine`, `aggregate_scalarize`, `promote_object_args`, the
+    /// object ABI lowering of the EVM section, and the effect summaries they
+    /// share. Without it no parameter is `noalias` for them: it is no root,
+    /// and overlaps every reference that is not an allocation of the
+    /// function. The inliner's cost model still reads the attribute.
+    pub object_noalias_roots: bool,
 }
 
 impl Default for PassOptions {
@@ -198,6 +209,7 @@ impl Default for PassOptions {
             sccp_removes_dead_calls: true,
             gvn_merges_calls: true,
             gvn_merges_object_reads: true,
+            object_noalias_roots: true,
         }
     }
 }
@@ -979,7 +991,11 @@ impl Pipeline {
                             MachinePassKind::PromoteObjectArgs,
                             StepKind::PromoteObjectArgs,
                         ),
-                        || ObjectArgPromotion::default().run(module),
+                        || {
+                            ObjectArgPromotion::default()
+                                .trusting_noalias(options.object_noalias_roots)
+                                .run(module)
+                        },
                     );
                     func_behavior_dirty = true;
                 }
@@ -1079,9 +1095,9 @@ fn run_module_pass(
 ) -> PassResult {
     let _span = debug_span!("sonatina.optim.pipeline.pass_round", pass = pass.as_str()).entered();
     if pass.needs_object_facts() {
-        round_facts
-            .objects
-            .get_or_insert_with(|| ModuleObjectFacts::compute(module, true));
+        round_facts.objects.get_or_insert_with(|| {
+            ModuleObjectFacts::compute(module, options.object_noalias_roots)
+        });
     }
     let object_effects = round_facts.objects.as_ref().map(ModuleObjectFacts::effects);
     let local_object_args = round_facts
@@ -1198,7 +1214,9 @@ fn run_pass(
         }
         Pass::AggregateCombine => {
             let _span = trace_span!("sonatina.optim.pipeline.pass.aggregate_combine").entered();
-            AggregateCombine::default().run_with_effects(func, object_effects)
+            AggregateCombine::default()
+                .trusting_noalias(options.object_noalias_roots)
+                .run_with_effects(func, object_effects)
         }
         Pass::BranchCanonicalize => {
             let _span = trace_span!("sonatina.optim.pipeline.pass.branch_canonicalize").entered();
@@ -1208,27 +1226,26 @@ fn run_pass(
         }
         Pass::ObjectLoadStore => {
             let _span = trace_span!("sonatina.optim.pipeline.pass.object_load_store").entered();
+            let mut solver =
+                ObjectLoadStore::default().trusting_noalias(options.object_noalias_roots);
             if options.object_module_facts
                 && let (Some(func_ref), Some(local_object_args), Some(object_effects)) =
                     (func_ref, local_object_args, object_effects)
             {
-                ObjectLoadStore::default().run_for_func(
-                    func_ref,
-                    func,
-                    local_object_args,
-                    object_effects,
-                )
+                solver.run_for_func(func_ref, func, local_object_args, object_effects)
             } else {
-                ObjectLoadStore::default().run(func)
+                solver.run(func)
             }
         }
         Pass::AggregateScalarize => {
             let _span = trace_span!("sonatina.optim.pipeline.pass.aggregate_scalarize").entered();
+            let mut solver =
+                AggregateScalarize::default().trusting_noalias(options.object_noalias_roots);
             if options.scalarize_module_facts
                 && let (Some(func_ref), Some(local_object_args), Some(object_effects)) =
                     (func_ref, local_object_args, object_effects)
             {
-                AggregateScalarize::default().run_for_func(
+                solver.run_for_func(
                     func_ref,
                     func,
                     local_object_args,
@@ -1236,7 +1253,7 @@ fn run_pass(
                     arg_invariance,
                 )
             } else {
-                AggregateScalarize::default().run(func)
+                solver.run(func)
             }
         }
         Pass::LoadStore => {
@@ -1245,7 +1262,8 @@ fn run_pass(
                 let _span = trace_span!("sonatina.optim.pipeline.load_store.compute_cfg").entered();
                 ctx.cfg.compute(func);
             }
-            let mut solver = LoadStoreSolver::recording(log.is_some());
+            let mut solver = LoadStoreSolver::recording(log.is_some())
+                .trusting_noalias(options.object_noalias_roots);
             let changed = {
                 let _span = trace_span!("sonatina.optim.pipeline.load_store.solve").entered();
                 solver.run_with_effects(func, &mut ctx.cfg, object_effects)
@@ -1448,7 +1466,8 @@ fn run_pass(
                 ctx.lpt.compute(&ctx.cfg, &ctx.domtree);
             }
             let mut solver = LicmSolver::new();
-            let mut object_memory = ObjectMemoryAnalysis::default();
+            let mut object_memory =
+                ObjectMemoryAnalysis::default().trusting_noalias(options.object_noalias_roots);
             let func_local_object_args = func_ref
                 .and_then(|func_ref| local_object_args.and_then(|args| args.get(&func_ref)));
             object_memory.compute(func, func_local_object_args, object_effects);
@@ -1548,7 +1567,8 @@ fn run_pass(
             }
             let mut solver = GvnSolver::new().with_call_merging(options.gvn_merges_calls);
             let object_memory = options.gvn_merges_object_reads.then(|| {
-                let mut object_memory = ObjectMemoryAnalysis::default();
+                let mut object_memory =
+                    ObjectMemoryAnalysis::default().trusting_noalias(options.object_noalias_roots);
                 let func_local_object_args = func_ref
                     .and_then(|func_ref| local_object_args.and_then(|args| args.get(&func_ref)));
                 object_memory.compute(func, func_local_object_args, object_effects);
@@ -1765,6 +1785,181 @@ func private %f(v0.i256) -> i256 {
             );
             let loads = if gvn_merges_object_reads { 0 } else { 2 };
             assert_eq!(text.matches("obj.load").count(), loads, "{text}");
+        }
+    }
+
+    /// Without [`PassOptions::object_noalias_roots`], `object_load_store`
+    /// takes no parameter for `noalias`: the opaque call may write the object.
+    #[test]
+    fn object_load_store_noalias_roots_are_a_pass_option() {
+        for object_noalias_roots in [true, false] {
+            let text = run_passes_and_dump_f(
+                r#"
+target = "x86_64-unknown-native"
+
+declare external %opaque();
+
+func private %f(noalias v0.objref<i64>) -> i64 {
+    block0:
+        obj.store v0 7.i64;
+        call %opaque;
+        v1.i64 = obj.load v0;
+        return v1;
+}
+"#,
+                &[Pass::ObjectLoadStore],
+                PassOptions {
+                    object_noalias_roots,
+                    ..PassOptions::default()
+                },
+            );
+            assert_eq!(
+                text.contains("return 7.i64"),
+                object_noalias_roots,
+                "{text}"
+            );
+        }
+    }
+
+    /// Without [`PassOptions::object_noalias_roots`], `gvn` numbers the second
+    /// read of a `noalias` parameter across the opaque call as a new value.
+    #[test]
+    fn gvn_noalias_roots_are_a_pass_option() {
+        for object_noalias_roots in [true, false] {
+            let text = run_passes_and_dump_f(
+                r#"
+target = "x86_64-unknown-native"
+
+declare external %opaque();
+
+func private %f(noalias v0.objref<i64>) -> i64 {
+    block0:
+        v1.i64 = obj.load v0;
+        call %opaque;
+        v2.i64 = obj.load v0;
+        v3.i64 = add v1 v2;
+        return v3;
+}
+"#,
+                &[Pass::Gvn],
+                PassOptions {
+                    object_noalias_roots,
+                    ..PassOptions::default()
+                },
+            );
+            let loads = if object_noalias_roots { 1 } else { 2 };
+            assert_eq!(text.matches("obj.load").count(), loads, "{text}");
+        }
+    }
+
+    /// Without [`PassOptions::object_noalias_roots`], `licm` keeps the read of
+    /// `len` in the loop: the store through `v0` may write it.
+    #[test]
+    fn licm_noalias_roots_are_a_pass_option() {
+        for object_noalias_roots in [true, false] {
+            let text = run_passes_and_dump_f(
+                r#"
+target = "x86_64-unknown-native"
+
+type @vm = { i64, i64 };
+type @code = { i64, i64 };
+
+func private %f(noalias v0.objref<@vm>, v1.objref<@code>) -> i64 {
+    block0:
+        v2.objref<i64> = obj.proj v0 0.i64;
+        v3.objref<i64> = obj.proj v1 1.i64;
+        v8.i64 = obj.load v3;
+        jump block1;
+    block1:
+        v4.i64 = obj.load v2;
+        v5.i64 = obj.load v3;
+        v6.i1 = lt v4 v5;
+        br v6 block2 block3;
+    block2:
+        v7.i64 = add v4 1.i64;
+        obj.store v2 v7;
+        jump block1;
+    block3:
+        return v4;
+}
+"#,
+                &[Pass::Licm],
+                PassOptions {
+                    object_noalias_roots,
+                    ..PassOptions::default()
+                },
+            );
+            let header = text.split("block1:").nth(1).unwrap();
+            assert_eq!(
+                header.contains("obj.load v3"),
+                !object_noalias_roots,
+                "{text}"
+            );
+        }
+    }
+
+    /// Without [`PassOptions::object_noalias_roots`], `load_store` lets the
+    /// store through a `noalias` object write the memory of a raw pointer.
+    #[test]
+    fn load_store_noalias_roots_are_a_pass_option() {
+        for object_noalias_roots in [true, false] {
+            let text = run_passes_and_dump_f(
+                r#"
+target = "evm-ethereum-osaka"
+
+func public %f(noalias v0.objref<i256>, v9.*i256) -> i256 {
+block0:
+    mstore v9 1.i256 i256;
+    obj.store v0 5.i256;
+    v2.i256 = mload v9 i256;
+    return v2;
+}
+"#,
+                &[Pass::LoadStore],
+                PassOptions {
+                    object_noalias_roots,
+                    ..PassOptions::default()
+                },
+            );
+            assert_eq!(text.contains("mload"), !object_noalias_roots, "{text}");
+        }
+    }
+
+    /// Without [`PassOptions::object_noalias_roots`], `aggregate_combine`
+    /// takes the store through `v1` for one that may write the payload that
+    /// `v0` holds.
+    #[test]
+    fn aggregate_combine_noalias_roots_are_a_pass_option() {
+        for object_noalias_roots in [true, false] {
+            let text = run_passes_and_dump_f(
+                r#"
+target = "evm-ethereum-osaka"
+
+type @OptionI256 = enum {
+    #None,
+    #Some(i256),
+};
+
+func private %f(noalias v0.objref<@OptionI256>, v1.objref<i256>) -> i256 {
+block0:
+    enum.write_variant v0 #Some (9.i256);
+    obj.store v1 3.i256;
+    v2.objref<i256> = enum.proj v0 #Some 0.i8;
+    v3.i256 = obj.load v2;
+    return v3;
+}
+"#,
+                &[Pass::AggregateCombine],
+                PassOptions {
+                    object_noalias_roots,
+                    ..PassOptions::default()
+                },
+            );
+            assert_eq!(
+                text.contains("return 9.i256"),
+                object_noalias_roots,
+                "{text}"
+            );
         }
     }
 

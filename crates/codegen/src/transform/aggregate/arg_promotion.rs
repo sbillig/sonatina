@@ -86,9 +86,17 @@ impl SignatureRewritePlan for Plan {
 #[derive(Default)]
 pub struct ObjectArgPromotion {
     layouts: AggregateLayoutCache,
+    ignores_noalias: bool,
 }
 
 impl ObjectArgPromotion {
+    /// Without `trust_noalias` no parameter is `noalias`: its reads move to
+    /// the calls only where they all execute in the entry prefix.
+    pub fn trusting_noalias(mut self, trust_noalias: bool) -> Self {
+        self.ignores_noalias = !trust_noalias;
+        self
+    }
+
     pub fn run(&mut self, module: &Module) -> ObjectArgPromotionStats {
         self.layouts.clear();
         let mut blocked: FxHashSet<_> = collect_object_roots(module).into_iter().collect();
@@ -105,12 +113,15 @@ impl ObjectArgPromotion {
         loop {
             // Complete each signature/call cutover before rebuilding any facts.
             func_behavior::analyze_module(module);
-            let object_effects = compute_object_effect_summaries(module, true);
+            let object_effects = compute_object_effect_summaries(module, !self.ignores_noalias);
             // Promotion can split an exposed signature class and enable a
             // previously blocked output rewrite. Reserve candidate outputs
             // before filtering plans against the current signature classes.
-            let synthetic_outputs =
-                ObjectReturnOutParam.collect_candidate_plans(module, &object_effects);
+            let synthetic_outputs = ObjectReturnOutParam.collect_candidate_plans(
+                module,
+                &object_effects,
+                !self.ignores_noalias,
+            );
             let mut plans = FxHashMap::default();
             for func_ref in module.funcs() {
                 if blocked.contains(&func_ref) || !module.ctx.func_linkage(func_ref).is_private() {
@@ -183,7 +194,9 @@ impl ObjectArgPromotion {
             // entry prefix: other memory accesses, calls, allocations and
             // branches are barriers.
             if reads.fields.is_empty()
-                || !(func.is_noalias_arg(argument) && sig.is_readonly_arg(arg_index))
+                || !(!self.ignores_noalias
+                    && func.is_noalias_arg(argument)
+                    && sig.is_readonly_arg(arg_index))
                     && unconditional_read_prefix(
                         func,
                         ReadPrefixRequirement::SingleExecution,

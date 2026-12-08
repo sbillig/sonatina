@@ -4470,7 +4470,7 @@ block0:
 "#,
             );
             let func_ref = lookup_func(&module, "make");
-            let mut outputs = ObjectReturnOutParam.run_with_synthetic_out_args(&module);
+            let mut outputs = ObjectReturnOutParam.run_with_synthetic_out_args(&module, true);
             module.func_store.modify(func_ref, |func| {
                 // Same-typed parameters leave the declaration valid, but index zero
                 // now denotes the borrowed input instead of the compiler's output.
@@ -4551,8 +4551,8 @@ func private %make(v0.i256) -> objref<@one> {
         let func_ref = lookup_func(&module, "make");
         let mut local_object_args =
             crate::transform::aggregate::collect_local_object_arg_info(&module);
-        let synthetic_out_args =
-            crate::transform::aggregate::ObjectReturnOutParam.run_with_synthetic_out_args(&module);
+        let synthetic_out_args = crate::transform::aggregate::ObjectReturnOutParam
+            .run_with_synthetic_out_args(&module, true);
         crate::transform::aggregate::merge_local_object_arg_info(
             &module,
             &mut local_object_args,
@@ -4619,8 +4619,8 @@ func private %choose_pair(v0.i1, v1.i256, v2.i256) -> objref<@pair> {
         let func_ref = lookup_func(&module, "choose_pair");
         let mut local_object_args =
             crate::transform::aggregate::collect_local_object_arg_info(&module);
-        let synthetic_out_args =
-            crate::transform::aggregate::ObjectReturnOutParam.run_with_synthetic_out_args(&module);
+        let synthetic_out_args = crate::transform::aggregate::ObjectReturnOutParam
+            .run_with_synthetic_out_args(&module, true);
         crate::transform::aggregate::merge_local_object_arg_info(
             &module,
             &mut local_object_args,

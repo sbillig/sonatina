@@ -125,15 +125,19 @@ pub struct ObjectReturnOutParam;
 
 impl ObjectReturnOutParam {
     pub fn run(&mut self, module: &Module) -> bool {
-        !self.run_with_synthetic_out_args(module).is_empty()
+        !self.run_with_synthetic_out_args(module, true).is_empty()
     }
 
-    pub(super) fn run_with_synthetic_out_args(&mut self, module: &Module) -> LocalObjectArgMap {
+    pub(super) fn run_with_synthetic_out_args(
+        &mut self,
+        module: &Module,
+        trust_noalias: bool,
+    ) -> LocalObjectArgMap {
         let mut synthetic_out_args = LocalObjectArgMap::default();
 
         loop {
-            let object_effects = compute_object_effect_summaries(module, true);
-            let plans = self.collect_plans(module, &object_effects);
+            let object_effects = compute_object_effect_summaries(module, trust_noalias);
+            let plans = self.collect_plans(module, &object_effects, trust_noalias);
             if plans.is_empty() {
                 return synthetic_out_args;
             }
@@ -169,8 +173,9 @@ impl ObjectReturnOutParam {
         &self,
         module: &Module,
         object_effects: &ObjectEffectSummaryMap,
+        trust_noalias: bool,
     ) -> FxHashMap<FuncRef, FuncPlan> {
-        let mut plans = self.collect_candidate_plans(module, object_effects);
+        let mut plans = self.collect_candidate_plans(module, object_effects, trust_noalias);
 
         loop {
             let before_len = plans.len();
@@ -204,6 +209,7 @@ impl ObjectReturnOutParam {
         &self,
         module: &Module,
         object_effects: &ObjectEffectSummaryMap,
+        trust_noalias: bool,
     ) -> FxHashMap<FuncRef, FuncPlan> {
         let mut plans = FxHashMap::default();
 
@@ -223,7 +229,13 @@ impl ObjectReturnOutParam {
             };
 
             let Some(roots) = module.func_store.view(func, |function| {
-                self.analyze_return_root(function, out_ty, out_elem_ty, object_effects)
+                self.analyze_return_root(
+                    function,
+                    out_ty,
+                    out_elem_ty,
+                    object_effects,
+                    trust_noalias,
+                )
             }) else {
                 continue;
             };
@@ -253,6 +265,7 @@ impl ObjectReturnOutParam {
         out_ty: Type,
         out_elem_ty: Type,
         object_effects: &ObjectEffectSummaryMap,
+        trust_noalias: bool,
     ) -> Option<SmallVec<[RewriteRoot; 4]>> {
         let root_slices = self.collect_candidate_return_root_slices(
             function,
@@ -264,7 +277,7 @@ impl ObjectReturnOutParam {
             return None;
         }
         let mut layout_cache = shape::AggregateLayoutCache::default();
-        let mut snapshot = ProvenanceSnapshot::new(function, Some(object_effects), true);
+        let mut snapshot = ProvenanceSnapshot::new(function, Some(object_effects), trust_noalias);
         let provenance_facts = AggregateFacts::from_root_slices(
             function,
             function.ctx(),
@@ -825,7 +838,7 @@ block0:
 }
 "#,
         );
-        let outputs = ObjectReturnOutParam.run_with_synthetic_out_args(&module);
+        let outputs = ObjectReturnOutParam.run_with_synthetic_out_args(&module, true);
         let func = lookup_func(&module, "make");
         let info = outputs[&func][&0];
         module.func_store.view(func, |function| {
@@ -1389,11 +1402,11 @@ block3:
         let mut pass = ObjectReturnOutParam;
         let object_effects = compute_object_effect_summaries(&module, true);
 
-        let candidates = pass.collect_candidate_plans(&module, &object_effects);
+        let candidates = pass.collect_candidate_plans(&module, &object_effects, true);
         assert!(candidates.contains_key(&make_pair));
         assert!(candidates.contains_key(&wrapper));
 
-        let mut after_higher_order = pass.collect_candidate_plans(&module, &object_effects);
+        let mut after_higher_order = pass.collect_candidate_plans(&module, &object_effects, true);
         private_abi::retain_higher_order_safe_plans(&module, &mut after_higher_order);
         assert!(
             !after_higher_order.contains_key(&make_pair),
@@ -1404,7 +1417,7 @@ block3:
             "wrapper should survive higher-order filtering because its own signature class is distinct"
         );
 
-        let final_plans = pass.collect_plans(&module, &object_effects);
+        let final_plans = pass.collect_plans(&module, &object_effects, true);
         assert!(
             !final_plans.contains_key(&wrapper),
             "dependency pruning should remove the wrapper after its returned-call callee disappears"
