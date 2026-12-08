@@ -36,7 +36,7 @@ use sonatina_ir::Module;
 
 fn compile_object(module: Module) -> Vec<u8> {
     Compile::new(module, CraneliftObjectBackend::new())
-        .with_opt_level(OptLevel::O2)
+        .with_profile(OptLevel::O2.profile())
         .compile()
         .expect("native compilation failed")
         .into_bytes()

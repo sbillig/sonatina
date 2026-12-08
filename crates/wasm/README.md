@@ -18,7 +18,7 @@ use sonatina_wasm::WasmBackend;
 
 fn compile_wasm(module: Module) -> Vec<u8> {
     Compile::new(module, WasmBackend::new())
-        .with_opt_level(OptLevel::O2)
+        .with_profile(OptLevel::O2.profile())
         .compile()
         .expect("wasm compilation failed")
         .into_bytes()
