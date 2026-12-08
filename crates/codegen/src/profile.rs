@@ -64,16 +64,14 @@ impl Profile {
     /// The verified profile at `level`: the level's profile without the
     /// module passes that have no checker and that no accepted contract
     /// needs, `bit_scan`, `code_sink`, `loop_unroll_small`,
-    /// `merge_index_checks` and `promote_object_args`, without the range
+    /// `merge_index_checks` and `promote_object_args`, and without the range
     /// analysis's bound on the return data size, which the proofs do not
-    /// assume, and without storage read forwarding, which they do not yet
-    /// prove.
+    /// assume.
     pub fn verified(level: OptLevel) -> Self {
         let mut profile = level.profile();
         profile.name = "verified";
         profile.passes = PassOptions {
             return_data_size_bound: false,
-            storage_forwarding: false,
         };
         profile.module.retain(
             |step| !matches!(step, Step::PromoteObjectArgs),
@@ -216,7 +214,6 @@ mod tests {
                         module: verified.module.clone(),
                         passes: PassOptions {
                             return_data_size_bound: false,
-                            storage_forwarding: false,
                         },
                         ..level.profile()
                     }
