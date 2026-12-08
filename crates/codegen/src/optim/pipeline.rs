@@ -165,6 +165,18 @@ pub struct PassOptions {
     /// The range analysis bounds the return data size below `2**62` bytes,
     /// as it bounds the other byte lengths the EVM reports.
     pub return_data_size_bound: bool,
+    /// The largest calldata size, in bytes, that the range analysis assumes.
+    /// `None` assumes nothing: the size has the full range of its type.
+    pub calldata_size_bound: Option<u64>,
+    /// The largest size of the running code, in bytes, that the range
+    /// analysis assumes; `None` assumes nothing.
+    pub code_size_bound: Option<u64>,
+    /// The largest size of another account's code, in bytes, that the range
+    /// analysis assumes; `None` assumes nothing.
+    pub ext_code_size_bound: Option<u64>,
+    /// The largest memory size, in bytes, that the range analysis assumes;
+    /// `None` assumes nothing.
+    pub msize_bound: Option<u64>,
     /// `object_load_store` reads the module's object facts: the objects a
     /// function's parameters name for its callers and the effects of its
     /// callees on the objects they are passed. Without them it runs on each
@@ -205,8 +217,11 @@ impl PassOptions {
     /// The bounds of the byte lengths that the range analysis assumes.
     pub fn byte_len_bounds(&self) -> ByteLenBounds {
         ByteLenBounds {
+            calldata_size: self.calldata_size_bound,
             return_data_size: self.return_data_size_bound.then_some(BYTE_LEN_BOUND),
-            ..ByteLenBounds::default()
+            code_size: self.code_size_bound,
+            ext_code_size: self.ext_code_size_bound,
+            msize: self.msize_bound,
         }
     }
 }
@@ -215,6 +230,10 @@ impl Default for PassOptions {
     fn default() -> Self {
         Self {
             return_data_size_bound: true,
+            calldata_size_bound: Some(BYTE_LEN_BOUND),
+            code_size_bound: Some(BYTE_LEN_BOUND),
+            ext_code_size_bound: Some(BYTE_LEN_BOUND),
+            msize_bound: Some(BYTE_LEN_BOUND),
             object_module_facts: true,
             scalarize_module_facts: true,
             sccp_removes_dead_calls: true,
@@ -1681,6 +1700,101 @@ func public %size() -> i256 {
                 FuncWriter::new(func, function).dump_string()
             });
             assert_eq!(text.contains(" and "), !return_data_size_bound, "{text}");
+        }
+    }
+
+    /// Without a bound, a comparison that only the bound of the byte length
+    /// decides stays: `gt` of a length with `BYTE_LEN_BOUND` is false if the
+    /// bound is at most that, whichever of the four lengths it is.
+    #[test]
+    fn byte_length_bounds_are_pass_options() {
+        type Set = fn(&mut PassOptions, Option<u64>);
+        let sources: [(&str, Set); 4] = [
+            ("evm_calldata_size", |options, bound| {
+                options.calldata_size_bound = bound
+            }),
+            ("evm_code_size", |options, bound| {
+                options.code_size_bound = bound
+            }),
+            ("evm_ext_code_size v0", |options, bound| {
+                options.ext_code_size_bound = bound
+            }),
+            ("evm_msize", |options, bound| options.msize_bound = bound),
+        ];
+        for (instruction, set) in sources {
+            for (bound, remains) in [
+                (Some(BYTE_LEN_BOUND), false),
+                (Some(BYTE_LEN_BOUND + 1), true),
+                (None, true),
+            ] {
+                let mut options = PassOptions::default();
+                set(&mut options, bound);
+                let text = run_passes_and_dump_f(
+                    &format!(
+                        r#"
+target = "evm-ethereum-osaka"
+
+func public %f(v0.i256) -> i256 {{
+    block0:
+        v1.i256 = {instruction};
+        v2.i1 = gt v1 {BYTE_LEN_BOUND}.i256;
+        br v2 block1 block2;
+
+    block1:
+        return 1.i256;
+
+    block2:
+        return v1;
+}}
+"#
+                    ),
+                    &[Pass::RangeBranchSimplify],
+                    options,
+                );
+                assert_eq!(
+                    text.contains("br v2"),
+                    remains,
+                    "{instruction} {bound:?}\n{text}"
+                );
+            }
+        }
+    }
+
+    /// The bound is a value: a calldata size at most `2**64 - 32` decides the
+    /// length check of a size truncated to 64 bits, one more does not.
+    #[test]
+    fn calldata_size_bound_is_a_value() {
+        for (bound, remains) in [
+            (Some(u64::MAX - 31), false),
+            (Some(u64::MAX - 30), true),
+            (None, true),
+        ] {
+            let text = run_passes_and_dump_f(
+                r#"
+target = "evm-ethereum-osaka"
+
+func public %f() -> i256 {
+    block0:
+        v0.i256 = evm_calldata_size;
+        v1.i64 = trunc v0 i64;
+        v2.i256 = zext v1 i256;
+        v3.i1 = gt v2 18446744073709551584.i256;
+        br v3 block1 block2;
+
+    block1:
+        return 1.i256;
+
+    block2:
+        return v2;
+}
+"#,
+                &[Pass::RangeBranchSimplify],
+                PassOptions {
+                    calldata_size_bound: bound,
+                    ..PassOptions::default()
+                },
+            );
+            assert_eq!(text.contains("br v3"), remains, "{bound:?}\n{text}");
         }
     }
 

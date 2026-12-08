@@ -65,8 +65,10 @@ impl Profile {
     /// module passes that have no checker and that no accepted contract
     /// needs, `bit_scan`, `code_sink`, `loop_unroll_small`,
     /// `merge_index_checks` and `promote_object_args`, and with the function
-    /// passes held to what the proofs check: the range analysis does not
-    /// bound the return data size, which the proofs do not assume,
+    /// passes held to what the proofs check: the range analysis assumes no
+    /// more of a byte length than the proofs do, calldata and code below
+    /// `2**64` bytes (`CalldataFits`, `CodeFits`) and nothing of the return
+    /// data, another account's code and the memory size,
     /// `object_load_store` and `aggregate_scalarize` read no module facts,
     /// `sccp` removes no call, `gvn` merges no call and no object read, and
     /// no pass takes a parameter for `noalias`.
@@ -78,6 +80,10 @@ impl Profile {
         profile.name = "verified";
         profile.passes = PassOptions {
             return_data_size_bound: false,
+            calldata_size_bound: Some(u64::MAX),
+            code_size_bound: Some(u64::MAX),
+            ext_code_size_bound: None,
+            msize_bound: None,
             object_module_facts: false,
             scalarize_module_facts: false,
             sccp_removes_dead_calls: false,
@@ -226,6 +232,10 @@ mod tests {
                         module: verified.module.clone(),
                         passes: PassOptions {
                             return_data_size_bound: false,
+                            calldata_size_bound: Some(u64::MAX),
+                            code_size_bound: Some(u64::MAX),
+                            ext_code_size_bound: None,
+                            msize_bound: None,
                             object_module_facts: false,
                             scalarize_module_facts: false,
                             sccp_removes_dead_calls: false,
