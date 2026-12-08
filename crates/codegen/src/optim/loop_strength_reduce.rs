@@ -1127,7 +1127,7 @@ fn make_i256_imm(func: &mut Function, value: u64) -> ValueId {
 mod tests {
     use sonatina_ir::{Immediate, ir_writer::FuncWriter, module::FuncRef};
     use sonatina_parser::parse_module;
-    use sonatina_verifier::{VerificationLevel, VerifierConfig, verify_function};
+    use sonatina_verifier::{VerificationLevel, VerifierConfig, verify_function, verify_module};
 
     use crate::optim::{
         branch_canonicalize::BranchCanonicalize, cfg_cleanup::CfgCleanup,
@@ -1813,5 +1813,81 @@ func public %f() -> i256 {
         ] {
             assert!(dump.contains(&text), "{text}\\n{dump}");
         }
+    }
+
+    /// `%f` sums `*(base + 32 * index)` over a counted loop whose induction variable `v2`
+    /// starts at the parameter `v1`; `body` makes the address `v6` from `v0` and `v2`.
+    fn counted_loop(body: &str) -> String {
+        format!(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %f(v0.*i256, v1.i256) -> i256 {{
+    block0:
+        jump block1;
+
+    block1:
+        v2.i256 = phi (v1 block0) (v8 block2);
+        v3.i256 = phi (0.i256 block0) (v7 block2);
+        v4.i1 = lt v2 100.i256;
+        br v4 block2 block3;
+
+    block2:
+{body}
+        v9.i256 = mload v6 i256;
+        v7.i256 = add v3 v9;
+        v8.i256 = add v2 1.i256;
+        jump block1;
+
+    block3:
+        return v3;
+}}
+"#
+        )
+    }
+
+    /// On the EVM target every integer has the size of a word, so the verifier accepts a
+    /// `bitcast` of the `i256` induction variable to `i64`.
+    #[test]
+    fn verifier_accepts_a_bitcast_of_the_index_to_a_narrower_integer() {
+        let src = counted_loop("        v5.i64 = bitcast v2 i64;\n        v6.*i256 = gep v0 v5;");
+        let module = parse_module(&src).expect("parse").module;
+        let report = verify_module(&module, &VerifierConfig::for_level(VerificationLevel::Full));
+        assert!(!report.has_errors(), "{report}");
+    }
+
+    /// The index is the low 64 bits of `v2`, which differ from `v2` once it reaches `2^64`.
+    #[test]
+    fn keeps_the_narrowing_of_an_index_by_bitcast() {
+        let (strength, dump, _) = recurrences(&counted_loop(
+            "        v5.i64 = bitcast v2 i64;\n        v6.*i256 = gep v0 v5;",
+        ));
+        assert_eq!(strength, [], "{dump}");
+    }
+
+    #[test]
+    fn keeps_the_narrowing_of_an_index_by_trunc() {
+        let (strength, dump, _) = recurrences(&counted_loop(
+            "        v5.i64 = trunc v2 i64;\n        v6.*i256 = gep v0 v5;",
+        ));
+        assert_eq!(strength, [], "{dump}");
+    }
+
+    /// `ptr_to_int v5 i64` keeps the low 64 bits of the pointer `v5`, and `int_to_ptr` makes
+    /// it a pointer again.
+    #[test]
+    fn keeps_the_truncation_of_a_pointer_to_64_bits() {
+        let (strength, dump, _) = recurrences(&counted_loop(
+            "        v5.*i256 = gep v0 v2;\n        v10.i64 = ptr_to_int v5 i64;\n        v6.*i256 = int_to_ptr v10 *i256;",
+        ));
+        assert_eq!(strength, [], "{dump}");
+    }
+
+    #[test]
+    fn follows_casts_between_equal_widths() {
+        let (strength, dump, _) = recurrences(&counted_loop(
+            "        v5.*i256 = gep v0 v2;\n        v10.i256 = ptr_to_int v5 i256;\n        v6.*i256 = int_to_ptr v10 *i256;",
+        ));
+        assert_eq!(strength.len(), 1, "{dump}");
     }
 }
