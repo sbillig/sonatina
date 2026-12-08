@@ -20,7 +20,7 @@ use crate::{
     domtree::DomTree,
     loop_analysis::LoopTree,
     object::lowering::{StepFacts, StepKind},
-    range_analysis::{RangeAnalysis, RangeEnv, RangeFact, fact_for_value},
+    range_analysis::{ByteLenBounds, RangeAnalysis, RangeEnv, RangeFact, fact_for_value},
 };
 
 use super::{
@@ -37,7 +37,7 @@ pub struct KnownBitsSimplify {
     /// `plans` can give a value uses that read more of it, as
     /// `shl 8 (shr 8 x)` -> `x` does, so these wait for a round without one.
     demand_plans: Vec<RewritePlan>,
-    return_data_size_bound: bool,
+    byte_len_bounds: ByteLenBounds,
 }
 
 #[derive(Clone, Copy)]
@@ -94,14 +94,14 @@ impl KnownBitsSimplify {
         Self {
             plans: Vec::new(),
             demand_plans: Vec::new(),
-            return_data_size_bound: true,
+            byte_len_bounds: ByteLenBounds::default(),
         }
     }
 
-    /// Whether the range analysis bounds the return data size; see
-    /// [`PassOptions::return_data_size_bound`].
-    pub fn with_return_data_size_bound(mut self, bound: bool) -> Self {
-        self.return_data_size_bound = bound;
+    /// The bounds of the byte lengths that the range analysis assumes; see
+    /// [`PassOptions::byte_len_bounds`].
+    pub fn with_byte_len_bounds(mut self, bounds: ByteLenBounds) -> Self {
+        self.byte_len_bounds = bounds;
         self
     }
 
@@ -143,7 +143,7 @@ impl KnownBitsSimplify {
             let mut lpt = LoopTree::new();
             lpt.compute(&cfg, &dom);
 
-            let mut analysis = RangeAnalysis::new(self.return_data_size_bound);
+            let mut analysis = RangeAnalysis::new(self.byte_len_bounds);
             analysis.compute(func, &cfg, &dom, &lpt);
             range_analysis = Some(analysis);
         }

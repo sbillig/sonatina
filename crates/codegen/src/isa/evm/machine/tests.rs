@@ -7,7 +7,7 @@ use crate::{
     loop_analysis::LoopTree,
     object::lowering::MachinePassKind,
     optim::{gvn::GvnSolver, known_bits_simplify::KnownBitsSimplify, steps::StepRecorder},
-    range_analysis::{RangeAnalysis, RangeFact},
+    range_analysis::{ByteLenBounds, RangeAnalysis, RangeFact},
 };
 use sonatina_ir::{
     ControlFlowGraph, I256, Immediate, Linkage, Module, Signature, Type, U256, ValueId,
@@ -986,7 +986,7 @@ fn machine_range_of_decided_word_compare_is_one() {
         domtree.compute(&cfg);
         let mut loops = LoopTree::new();
         loops.compute(&cfg, &domtree);
-        let mut analysis = RangeAnalysis::new(true);
+        let mut analysis = RangeAnalysis::new(ByteLenBounds::default());
         analysis.compute(function, &cfg, &domtree, &loops);
 
         let entry = function.layout.entry_block().unwrap();

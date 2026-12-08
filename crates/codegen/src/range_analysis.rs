@@ -43,9 +43,41 @@ pub struct RangeAnalysis {
     reachable: SecondaryMap<BlockId, bool>,
     initialized: SecondaryMap<BlockId, bool>,
     guarded_subs: FxHashSet<InstId>,
-    /// Whether the return data size is below `2**62`, as every other byte
-    /// length the EVM reports is.
-    return_data_size_bound: bool,
+    byte_len_bounds: ByteLenBounds,
+}
+
+/// The largest byte length that the EVM reports, as far as the range analysis
+/// assumes it by default. Gas is a `u64`, and transaction data costs at least
+/// 4 gas per byte, so the calldata of a transaction is below `2**62` bytes.
+/// Memory expansion costs quadratic gas, which keeps memory below `2**42`
+/// bytes, and message-call data and return data come from memory or from a
+/// precompile's input. EIP-170 and EIP-3860 cap code.
+pub const BYTE_LEN_BOUND: u64 = (1 << 62) - 1;
+
+/// The largest value of each byte length the EVM reports, in bytes: the range
+/// analysis gives the result of the instruction the interval from zero to its
+/// bound. `None` assumes nothing, so the result has the full range of its type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ByteLenBounds {
+    pub calldata_size: Option<u64>,
+    pub return_data_size: Option<u64>,
+    pub code_size: Option<u64>,
+    pub ext_code_size: Option<u64>,
+    pub msize: Option<u64>,
+}
+
+impl Default for ByteLenBounds {
+    /// [`BYTE_LEN_BOUND`] for every byte length.
+    fn default() -> Self {
+        let bound = Some(BYTE_LEN_BOUND);
+        Self {
+            calldata_size: bound,
+            return_data_size: bound,
+            code_size: bound,
+            ext_code_size: bound,
+            msize: bound,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,16 +111,15 @@ pub struct LowBits {
 }
 
 impl RangeAnalysis {
-    /// An analysis that bounds the return data size if
-    /// `return_data_size_bound`.
-    pub fn new(return_data_size_bound: bool) -> Self {
+    /// An analysis that bounds the byte lengths by `byte_len_bounds`.
+    pub fn new(byte_len_bounds: ByteLenBounds) -> Self {
         Self {
             entry_envs: SecondaryMap::default(),
             exit_envs: SecondaryMap::default(),
             reachable: SecondaryMap::default(),
             initialized: SecondaryMap::default(),
             guarded_subs: FxHashSet::default(),
-            return_data_size_bound,
+            byte_len_bounds,
         }
     }
 
@@ -277,13 +308,7 @@ impl RangeAnalysis {
     }
 
     pub(crate) fn transfer_inst(&self, func: &Function, env: &mut RangeEnv, inst: InstId) {
-        transfer_inst(
-            func,
-            env,
-            inst,
-            &self.guarded_subs,
-            self.return_data_size_bound,
-        );
+        transfer_inst(func, env, inst, &self.guarded_subs, self.byte_len_bounds);
     }
 
     fn simulate_block_from_entry(
@@ -621,7 +646,7 @@ fn transfer_inst(
     env: &mut RangeEnv,
     inst: InstId,
     guarded_subs: &FxHashSet<InstId>,
-    return_data_size_bound: bool,
+    byte_len_bounds: ByteLenBounds,
 ) {
     let kind = func.dfg.inst(inst).kind();
     match kind {
@@ -655,7 +680,7 @@ fn transfer_inst(
         }
         _ => {
             match evm_mload_bytes_fact(func, env, inst)
-                .or_else(|| evm_byte_len_fact(func, inst, return_data_size_bound))
+                .or_else(|| evm_byte_len_fact(func, inst, byte_len_bounds))
             {
                 Some((result, fact)) => set_env_fact(func, env, result, fact),
                 None => clear_inst_results(func, env, inst),
@@ -687,29 +712,32 @@ fn evm_mload_bytes_fact(
     None
 }
 
-/// Every byte length the EVM reports is below `2**62`. Gas is a `u64`, and
-/// transaction data costs at least 4 gas per byte. Memory expansion costs
-/// quadratic gas, which keeps memory below `2**42` bytes, and message-call
-/// data and return data come from memory or from a precompile's input.
-/// EIP-170 and EIP-3860 cap code. A result type too narrow for the bound
-/// keeps only what fits it. The return data size has the bound only if
-/// `return_data_size_bound`.
+/// The fact for the result of a byte length instruction: from zero to its
+/// bound in `bounds`, if it has one. A result type too narrow for the bound
+/// keeps only what fits it.
 fn evm_byte_len_fact(
     func: &Function,
     inst: InstId,
-    return_data_size_bound: bool,
+    bounds: ByteLenBounds,
 ) -> Option<(ValueId, RangeFact)> {
     let (set, data) = (func.inst_set(), func.dfg.inst(inst));
-    let is_byte_len = <&EvmCalldataSize as InstDowncast>::downcast(set, data).is_some()
-        || (return_data_size_bound
-            && <&EvmReturnDataSize as InstDowncast>::downcast(set, data).is_some())
-        || <&EvmCodeSize as InstDowncast>::downcast(set, data).is_some()
-        || <&EvmExtCodeSize as InstDowncast>::downcast(set, data).is_some()
-        || <&EvmMsize as InstDowncast>::downcast(set, data).is_some();
+    let bound = if <&EvmCalldataSize as InstDowncast>::downcast(set, data).is_some() {
+        bounds.calldata_size
+    } else if <&EvmReturnDataSize as InstDowncast>::downcast(set, data).is_some() {
+        bounds.return_data_size
+    } else if <&EvmCodeSize as InstDowncast>::downcast(set, data).is_some() {
+        bounds.code_size
+    } else if <&EvmExtCodeSize as InstDowncast>::downcast(set, data).is_some() {
+        bounds.ext_code_size
+    } else if <&EvmMsize as InstDowncast>::downcast(set, data).is_some() {
+        bounds.msize
+    } else {
+        None
+    }?;
     let result = func.dfg.inst_result_at(inst, 0)?;
     let ty = func.dfg.value_ty(result);
-    (is_byte_len && supports_range_facts(ty)).then(|| {
-        let hi = (U256::one() << 62) - U256::one();
+    supports_range_facts(ty).then(|| {
+        let hi = U256::from(bound);
         let len = RangeFact {
             unsigned: UnsignedInterval {
                 lo: U256::zero(),
@@ -3724,7 +3752,7 @@ func public %f(v0.i256, v1.i256) -> i256 {
         domtree.compute(&cfg);
         let mut lpt = LoopTree::new();
         lpt.compute(&cfg, &domtree);
-        let mut analysis = RangeAnalysis::new(true);
+        let mut analysis = RangeAnalysis::new(ByteLenBounds::default());
         analysis.compute(func, &cfg, &domtree, &lpt);
         analysis
     }

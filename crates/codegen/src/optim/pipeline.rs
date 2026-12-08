@@ -27,6 +27,7 @@ use crate::{
     domtree::DomTree,
     loop_analysis::LoopTree,
     object::lowering::{MachinePassKind, StepFacts, StepKind},
+    range_analysis::{BYTE_LEN_BOUND, ByteLenBounds},
     transform::aggregate::{
         ObjectArgPromotion,
         object_arg_invariance::{FunctionArgInvariance, compute_arg_invariance},
@@ -198,6 +199,16 @@ pub struct PassOptions {
     /// and overlaps every reference that is not an allocation of the
     /// function. The inliner's cost model still reads the attribute.
     pub object_noalias_roots: bool,
+}
+
+impl PassOptions {
+    /// The bounds of the byte lengths that the range analysis assumes.
+    pub fn byte_len_bounds(&self) -> ByteLenBounds {
+        ByteLenBounds {
+            return_data_size: self.return_data_size_bound.then_some(BYTE_LEN_BOUND),
+            ..ByteLenBounds::default()
+        }
+    }
 }
 
 impl Default for PassOptions {
@@ -1282,7 +1293,7 @@ fn run_pass(
         Pass::KnownBitsSimplify => {
             let _span = trace_span!("sonatina.optim.pipeline.pass.known_bits_simplify").entered();
             KnownBitsSimplify::new()
-                .with_return_data_size_bound(options.return_data_size_bound)
+                .with_byte_len_bounds(options.byte_len_bounds())
                 .run_with_steps(func, log.as_deref_mut())
         }
         Pass::CheckedArithElim => {
@@ -1312,7 +1323,7 @@ fn run_pass(
                     let _span =
                         trace_span!("sonatina.optim.pipeline.checked_arith_elim.solve").entered();
                     CheckedArithElim::new()
-                        .with_return_data_size_bound(options.return_data_size_bound)
+                        .with_byte_len_bounds(options.byte_len_bounds())
                         .run(func, &ctx.cfg, &ctx.domtree, &ctx.lpt)
                 }
             }
@@ -1412,7 +1423,7 @@ fn run_pass(
                     let _span = trace_span!("sonatina.optim.pipeline.range_branch_simplify.solve")
                         .entered();
                     let (changed, ranges) = RangeBranchSimplify::new()
-                        .with_return_data_size_bound(options.return_data_size_bound)
+                        .with_byte_len_bounds(options.byte_len_bounds())
                         .run_recording(func, &ctx.cfg, &ctx.domtree, &ctx.lpt, log.is_some());
                     facts = ranges.map(|ranges| StepFacts {
                         ranges: Some(ranges),

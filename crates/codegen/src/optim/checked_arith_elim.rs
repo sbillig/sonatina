@@ -10,12 +10,12 @@ use sonatina_ir::{
 use crate::{
     domtree::DomTree,
     loop_analysis::LoopTree,
-    range_analysis::{RangeAnalysis, RangeEnv, checked_value_fact},
+    range_analysis::{ByteLenBounds, RangeAnalysis, RangeEnv, checked_value_fact},
 };
 
 pub struct CheckedArithElim {
     plans: Vec<RewritePlan>,
-    return_data_size_bound: bool,
+    byte_len_bounds: ByteLenBounds,
 }
 
 #[derive(Clone, Copy)]
@@ -40,14 +40,14 @@ impl CheckedArithElim {
     pub fn new() -> Self {
         Self {
             plans: Vec::new(),
-            return_data_size_bound: true,
+            byte_len_bounds: ByteLenBounds::default(),
         }
     }
 
-    /// Whether the range analysis bounds the return data size; see
-    /// [`PassOptions::return_data_size_bound`].
-    pub fn with_return_data_size_bound(mut self, bound: bool) -> Self {
-        self.return_data_size_bound = bound;
+    /// The bounds of the byte lengths that the range analysis assumes; see
+    /// [`PassOptions::byte_len_bounds`].
+    pub fn with_byte_len_bounds(mut self, bounds: ByteLenBounds) -> Self {
+        self.byte_len_bounds = bounds;
         self
     }
 
@@ -64,7 +64,7 @@ impl CheckedArithElim {
 
         self.plans.clear();
 
-        let mut analysis = RangeAnalysis::new(self.return_data_size_bound);
+        let mut analysis = RangeAnalysis::new(self.byte_len_bounds);
         analysis.compute(func, cfg, dom, lpt);
 
         for block in func.layout.iter_block() {
