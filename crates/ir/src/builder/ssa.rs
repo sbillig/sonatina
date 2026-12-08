@@ -56,6 +56,16 @@ impl SsaBuilder {
         self.resolve_alias(value)
     }
 
+    /// The value each variable holds at the end of `block`, as recorded: its last definition there, or
+    /// the phi placed there for it. A phi later removed as trivial stays recorded; `resolve_alias` gives
+    /// the value that replaced it.
+    pub fn block_defs(&self, block: BlockId) -> impl Iterator<Item = (Variable, ValueId)> + '_ {
+        self.blocks[block]
+            .defs
+            .iter()
+            .filter_map(|(var, value)| Some((var, value.expand()?)))
+    }
+
     pub fn resolve_alias(&self, mut value: ValueId) -> ValueId {
         while let Some(alias) = self.aliases.get(&value) {
             if *alias == value {
@@ -342,6 +352,81 @@ mod tests {
     block0:
         v1.i32 = add 1.i32 1.i32;
         return;
+}
+"
+        );
+    }
+
+    #[test]
+    fn block_var_defs_name_phis_placed_by_seal_all() {
+        let mb = test_module_builder();
+        let (evm, mut builder) = test_func_builder(&mb, &[], Type::I32);
+        let is = evm.inst_set();
+
+        let var = builder.declare_var(Type::I32);
+        let blocks: Vec<_> = (0..5).map(|_| builder.append_block()).collect();
+
+        builder.switch_to_block(blocks[0]);
+        let one = builder.make_imm_value(1i32);
+        builder.def_var(var, one);
+        builder.insert_inst_no_result(Br::new(is, one, blocks[1], blocks[2]));
+
+        builder.switch_to_block(blocks[1]);
+        let two = builder.make_imm_value(2i32);
+        builder.def_var(var, two);
+        builder.insert_inst_no_result(Jump::new(is, blocks[3]));
+
+        builder.switch_to_block(blocks[2]);
+        builder.insert_inst_no_result(Jump::new(is, blocks[3]));
+
+        builder.switch_to_block(blocks[3]);
+        builder.insert_inst_no_result(Jump::new(is, blocks[4]));
+
+        // Nothing is sealed yet: the use places an incomplete phi in block 4, and sealing places
+        // the join's phi in block 3, which makes block 4's trivial.
+        builder.switch_to_block(blocks[4]);
+        let used = builder.use_var(var);
+        builder.insert_inst_no_result(Return::new_single(is, used));
+        builder.seal_all();
+
+        let join = builder
+            .func
+            .layout
+            .first_inst_of(blocks[3])
+            .and_then(|inst| builder.func.dfg.inst_result(inst))
+            .unwrap();
+        assert!(
+            builder
+                .func
+                .dfg
+                .is_phi(builder.func.dfg.value_inst(join).unwrap())
+        );
+        assert!(builder.block_var_defs(blocks[3]).eq([(var, join)]));
+        assert_eq!(builder.block_var_defs(blocks[2]).count(), 0);
+        assert_eq!(builder.resolve_alias(used), join);
+        assert_eq!(builder.resolve_alias(join), join);
+        builder.finish();
+
+        let module = mb.build();
+        let func_ref = module.funcs()[0];
+        assert_eq!(
+            dump_func(&module, func_ref),
+            "func public %test_func() -> i32 {
+    block0:
+        br 1.i32 block1 block2;
+
+    block1:
+        jump block3;
+
+    block2:
+        jump block3;
+
+    block3:
+        v3.i32 = phi (2.i32 block1) (1.i32 block2);
+        jump block4;
+
+    block4:
+        return v3;
 }
 "
         );

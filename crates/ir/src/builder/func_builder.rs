@@ -594,6 +594,17 @@ where
         self.ssa_builder.def_var(var, value, block);
     }
 
+    /// The value each variable holds at the end of `block`: its last definition there, or the phi
+    /// placed there for it, which may since have been removed as trivial (see `resolve_alias`).
+    pub fn block_var_defs(&self, block: BlockId) -> impl Iterator<Item = (Variable, ValueId)> + '_ {
+        self.ssa_builder.block_defs(block)
+    }
+
+    /// The value `value` stands for once trivial phis are removed: a removed phi's replacement.
+    pub fn resolve_alias(&self, value: ValueId) -> ValueId {
+        self.ssa_builder.resolve_alias(value)
+    }
+
     pub fn current_block(&self) -> Option<BlockId> {
         self.cursor.block(&self.func)
     }
