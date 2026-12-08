@@ -141,6 +141,9 @@ pub(super) struct InlineDecisionContext<'a> {
     pub object_effects: Option<&'a ObjectEffectSummaryMap>,
     /// The call's immediate arguments, by index.
     pub known_args: &'a [(usize, Immediate)],
+    /// Whether `sccp` removes dead calls when it estimates the callee's body
+    /// for `known_args`.
+    pub sccp_removes_dead_calls: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -429,7 +432,10 @@ fn reduces_to_small_leaf_helper(
                 let mut cfg = ControlFlowGraph::default();
                 for _ in 0..BOUND_SCCP_ROUNDS {
                     cfg.compute(&func);
-                    if !SccpSolver::new().run(&mut func, &mut cfg) {
+                    if !SccpSolver::new()
+                        .with_dead_call_removal(ctx.sccp_removes_dead_calls)
+                        .run(&mut func, &mut cfg)
+                    {
                         break;
                     }
                 }

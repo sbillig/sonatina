@@ -424,7 +424,7 @@ fn rewrite_calls(func: &mut Function, plans: &FxHashMap<FuncRef, Plan>) -> usize
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transform::aggregate::AggregateExpandAbi;
+    use crate::{optim::PassOptions, transform::aggregate::AggregateExpandAbi};
     use sonatina_parser::parse_module;
     use sonatina_verifier::{VerificationLevel, VerifierConfig, verify_module_or_panic};
 
@@ -525,7 +525,7 @@ block0:
             );
             verify_module_or_panic(&module, &config);
             ObjectAggregateAbi::new(ObjectAggregateAbiConfig::default())
-                .lower_to_memory(&module, false, None)
+                .lower_to_memory(&module, false, PassOptions::default(), None)
                 .unwrap();
             AggregateExpandAbi::default().run(&module);
             verify_module_or_panic(&module, &config);
@@ -605,7 +605,7 @@ block0:
             );
             verify_module_or_panic(&module, &config);
             ObjectAggregateAbi::new(ObjectAggregateAbiConfig::default())
-                .lower_to_memory(&module, false, None)
+                .lower_to_memory(&module, false, PassOptions::default(), None)
                 .unwrap();
             verify_module_or_panic(&module, &config);
             let args = module

@@ -420,6 +420,7 @@ impl EvmPipelineContext<'_> {
         ObjectAggregateAbi::default().lower_to_memory(
             module,
             self.backend.profile.object_abi_cleanup,
+            self.backend.profile.passes,
             self.recorder.as_mut(),
         )?;
         self.record_pass(

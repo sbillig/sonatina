@@ -156,20 +156,43 @@ pub enum Pass {
     RebuildUsers,
 }
 
-/// What the function passes may assume, wherever they run: in the module
-/// schedule, the EVM section pipeline and the machine round. The default is
-/// what the optimization levels run.
+/// What the function passes may assume, know and merge, wherever they run:
+/// in the module schedule, the EVM section pipeline and the machine round. The
+/// default is what the optimization levels run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PassOptions {
     /// The range analysis bounds the return data size below `2**62` bytes,
     /// as it bounds the other byte lengths the EVM reports.
     pub return_data_size_bound: bool,
+    /// `object_load_store` reads the module's object facts: the objects a
+    /// function's parameters name for its callers and the effects of its
+    /// callees on the objects they are passed. Without them it runs on each
+    /// function alone in the module schedule, and does not run in the EVM
+    /// section pipeline, where it has no other form.
+    pub object_module_facts: bool,
+    /// `aggregate_scalarize` reads the module's object facts, as
+    /// `object_module_facts`: the roots of a function's parameters, the
+    /// effects of its callees, and which parameters its callers leave
+    /// unchanged. Without them it runs on each function alone.
+    pub scalarize_module_facts: bool,
+    /// The dead-code removal of `sccp` removes a call whose result nothing
+    /// uses when the effects of the callee, as they are now, allow it.
+    /// Without this it keeps every call.
+    pub sccp_removes_dead_calls: bool,
+    /// `gvn` gives a call without effects the value of an equal earlier call.
+    /// Without this every call gets a class of its own, as an instruction
+    /// with an effect does.
+    pub gvn_merges_calls: bool,
 }
 
 impl Default for PassOptions {
     fn default() -> Self {
         Self {
             return_data_size_bound: true,
+            object_module_facts: true,
+            scalarize_module_facts: true,
+            sccp_removes_dead_calls: true,
+            gvn_merges_calls: true,
         }
     }
 }
@@ -885,7 +908,8 @@ impl Pipeline {
         .entered();
         let mut func_behavior_dirty = true;
         // One inliner for every inline step, so its history spans them.
-        let mut inliner = Inliner::new(self.inliner_config);
+        let mut inliner = Inliner::new(self.inliner_config)
+            .with_sccp_dead_call_removal(options.sccp_removes_dead_calls);
 
         for (step_index, step) in self.steps.iter().enumerate() {
             let _step_span = debug_span!(
@@ -1179,8 +1203,9 @@ fn run_pass(
         }
         Pass::ObjectLoadStore => {
             let _span = trace_span!("sonatina.optim.pipeline.pass.object_load_store").entered();
-            if let (Some(func_ref), Some(local_object_args), Some(object_effects)) =
-                (func_ref, local_object_args, object_effects)
+            if options.object_module_facts
+                && let (Some(func_ref), Some(local_object_args), Some(object_effects)) =
+                    (func_ref, local_object_args, object_effects)
             {
                 ObjectLoadStore::default().run_for_func(
                     func_ref,
@@ -1194,8 +1219,9 @@ fn run_pass(
         }
         Pass::AggregateScalarize => {
             let _span = trace_span!("sonatina.optim.pipeline.pass.aggregate_scalarize").entered();
-            if let (Some(func_ref), Some(local_object_args), Some(object_effects)) =
-                (func_ref, local_object_args, object_effects)
+            if options.scalarize_module_facts
+                && let (Some(func_ref), Some(local_object_args), Some(object_effects)) =
+                    (func_ref, local_object_args, object_effects)
             {
                 AggregateScalarize::default().run_for_func(
                     func_ref,
@@ -1381,7 +1407,8 @@ fn run_pass(
                 let _span = trace_span!("sonatina.optim.pipeline.sccp.compute_cfg").entered();
                 ctx.cfg.compute(func);
             }
-            let mut solver = SccpSolver::new();
+            let mut solver =
+                SccpSolver::new().with_dead_call_removal(options.sccp_removes_dead_calls);
             let changed = {
                 let _span = trace_span!("sonatina.optim.pipeline.sccp.solve").entered();
                 solver.run_with_steps(func, &mut ctx.cfg, log.as_deref_mut())
@@ -1514,7 +1541,7 @@ fn run_pass(
                 let _span = trace_span!("sonatina.optim.pipeline.gvn.compute_domtree").entered();
                 ctx.domtree.compute(&ctx.cfg);
             }
-            let mut solver = GvnSolver::new();
+            let mut solver = GvnSolver::new().with_call_merging(options.gvn_merges_calls);
             let mut object_memory = ObjectMemoryAnalysis::default();
             let func_local_object_args = func_ref
                 .and_then(|func_ref| local_object_args.and_then(|args| args.get(&func_ref)));
@@ -1607,6 +1634,7 @@ func public %size() -> i256 {
                 None,
                 PassOptions {
                     return_data_size_bound,
+                    ..PassOptions::default()
                 },
             );
             let func = module.funcs()[0];
@@ -1614,6 +1642,91 @@ func public %size() -> i256 {
                 FuncWriter::new(func, function).dump_string()
             });
             assert_eq!(text.contains(" and "), !return_data_size_bound, "{text}");
+        }
+    }
+
+    /// The text of `%f` of `module`, after the function passes `passes` ran
+    /// on the module under `options`.
+    fn run_passes_and_dump_f(source: &str, passes: &[Pass], options: PassOptions) -> String {
+        let module = parse_module(source).unwrap().module;
+        run_function_pass_round(&module, passes, &mut true, None, None, options);
+        let f = module
+            .funcs()
+            .into_iter()
+            .find(|&func| module.ctx.func_sig(func, |sig| sig.name() == "f"))
+            .unwrap();
+        module
+            .func_store
+            .view(f, |func| FuncWriter::new(f, func).dump_string())
+    }
+
+    /// Without [`PassOptions::sccp_removes_dead_calls`], the dead-code
+    /// removal of `sccp` keeps a call to a function without effects whose
+    /// result nothing uses.
+    #[test]
+    fn sccp_dead_call_removal_is_a_pass_option() {
+        for sccp_removes_dead_calls in [true, false] {
+            let text = run_passes_and_dump_f(
+                r#"
+target = "evm-ethereum-osaka"
+
+func private %inc(v0.i256) -> i256 {
+    block0:
+        v1.i256 = add v0 1.i256;
+        return v1;
+}
+
+func public %f(v0.i256) -> i256 {
+    block0:
+        v1.i256 = call %inc v0;
+        return v0;
+}
+"#,
+                &[Pass::Sccp],
+                PassOptions {
+                    sccp_removes_dead_calls,
+                    ..PassOptions::default()
+                },
+            );
+            assert_eq!(
+                text.contains("call %inc"),
+                !sccp_removes_dead_calls,
+                "{text}"
+            );
+        }
+    }
+
+    /// Without [`PassOptions::gvn_merges_calls`], `gvn` keeps both of two
+    /// equal calls to a function without effects.
+    #[test]
+    fn gvn_call_merging_is_a_pass_option() {
+        for gvn_merges_calls in [true, false] {
+            let text = run_passes_and_dump_f(
+                r#"
+target = "evm-ethereum-osaka"
+
+func private %inc(v0.i256) -> i256 {
+    block0:
+        v1.i256 = add v0 1.i256;
+        return v1;
+}
+
+func public %f(v0.i256) -> i256 {
+    block0:
+        v1.i256 = call %inc v0;
+        v2.i256 = call %inc v0;
+        v3.i256 = add v1 v2;
+        return v3;
+}
+"#,
+                &[Pass::Gvn],
+                PassOptions {
+                    gvn_merges_calls,
+                    ..PassOptions::default()
+                },
+            );
+            let calls = if gvn_merges_calls { 1 } else { 2 };
+            assert_eq!(text.matches("call %inc").count(), calls, "{text}");
         }
     }
 

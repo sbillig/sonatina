@@ -51,6 +51,11 @@ pub struct SccpSolver {
     aux_edge_deps_by_inst: SecondaryMap<InstId, SmallVec<[BlockEdge; 2]>>,
     aux_users_by_value: SecondaryMap<ValueId, SmallVec<[InstId; 2]>>,
     aux_users_by_edge: FxHashMap<BlockEdge, SmallVec<[InstId; 2]>>,
+
+    /// Whether the dead-code removal after folding removes a call that
+    /// nothing uses and that the callee's effects, as currently known, allow
+    /// to remove. Otherwise it keeps every call.
+    removes_dead_calls: bool,
 }
 
 impl SccpSolver {
@@ -67,8 +72,17 @@ impl SccpSolver {
             aux_edge_deps_by_inst: SecondaryMap::default(),
             aux_users_by_value: SecondaryMap::default(),
             aux_users_by_edge: FxHashMap::default(),
+            removes_dead_calls: true,
         }
     }
+
+    /// Sets whether the dead-code removal after folding removes dead calls,
+    /// as [`PassOptions::sccp_removes_dead_calls`](crate::optim::PassOptions::sccp_removes_dead_calls).
+    pub fn with_dead_call_removal(mut self, removes_dead_calls: bool) -> Self {
+        self.removes_dead_calls = removes_dead_calls;
+        self
+    }
+
     pub fn run(&mut self, func: &mut Function, cfg: &mut ControlFlowGraph) -> bool {
         self.run_with_steps(func, cfg, None)
     }
@@ -164,8 +178,12 @@ impl SccpSolver {
         StepLog::step(&mut steps, 3, StepKind::CfgCleanup, func, None);
         cfg.compute(func);
 
-        changed |= AdceSolver::with_call_policy(AdceCallPolicy::UseCurrentFuncEffects)
-            .run_with_steps(func, steps, 4);
+        let call_policy = if self.removes_dead_calls {
+            AdceCallPolicy::UseCurrentFuncEffects
+        } else {
+            AdceCallPolicy::ConservativeCalls
+        };
+        changed |= AdceSolver::with_call_policy(call_policy).run_with_steps(func, steps, 4);
         cfg.compute(func);
         changed
     }

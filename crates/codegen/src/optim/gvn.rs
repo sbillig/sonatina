@@ -142,6 +142,11 @@ pub struct GvnSolver {
 
     /// The blocks on a CFG cycle.
     cyclic_blocks: BitSet<BlockId>,
+
+    /// Whether a call without effects gets the class of an equal earlier
+    /// call. Otherwise every call gets a class of its own, as an instruction
+    /// with an effect does.
+    merges_calls: bool,
 }
 
 struct GvnExprFacts<'a, 'b> {
@@ -175,8 +180,17 @@ impl GvnSolver {
             value_phi_table: FxHashMap::default(),
             always_avail: Vec::default(),
             cyclic_blocks: BitSet::default(),
+            merges_calls: true,
         }
     }
+
+    /// Sets whether calls without effects are merged, as
+    /// [`PassOptions::gvn_merges_calls`](crate::optim::PassOptions::gvn_merges_calls).
+    pub fn with_call_merging(mut self, merges_calls: bool) -> Self {
+        self.merges_calls = merges_calls;
+        self
+    }
+
     /// The main entry point of the struct.
     /// `cfg` and `domtree` is modified to reflect graph structure change.
     pub fn run(
@@ -611,7 +625,10 @@ impl GvnSolver {
 
         // If insn has a side effect, create new class if the value still belongs to
         // `INITIAL_CLASS`. A phi has none: its class follows its inputs.
-        if func.dfg.effect_summary(insn).has_effect() && object_read.is_none() {
+        if (func.dfg.effect_summary(insn).has_effect()
+            || (!self.merges_calls && func.dfg.is_call(insn)))
+            && object_read.is_none()
+        {
             if self.value_class(inst_result) == INITIAL_CLASS {
                 let class = self.make_class(gvn_insn, None);
                 let move_result = self.assign_class(inst_result, class);

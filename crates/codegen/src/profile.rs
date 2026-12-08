@@ -64,14 +64,23 @@ impl Profile {
     /// The verified profile at `level`: the level's profile without the
     /// module passes that have no checker and that no accepted contract
     /// needs, `bit_scan`, `code_sink`, `loop_unroll_small`,
-    /// `merge_index_checks` and `promote_object_args`, and without the range
-    /// analysis's bound on the return data size, which the proofs do not
-    /// assume.
+    /// `merge_index_checks` and `promote_object_args`, and with the function
+    /// passes held to what the proofs check: the range analysis does not
+    /// bound the return data size, which the proofs do not assume,
+    /// `object_load_store` and `aggregate_scalarize` read no module facts,
+    /// `sccp` removes no call and `gvn` merges none.
+    ///
+    /// A pass whose checker runs only on the EVM section pipeline leaves the
+    /// module schedule by joining the passes of the `retain` below.
     pub fn verified(level: OptLevel) -> Self {
         let mut profile = level.profile();
         profile.name = "verified";
         profile.passes = PassOptions {
             return_data_size_bound: false,
+            object_module_facts: false,
+            scalarize_module_facts: false,
+            sccp_removes_dead_calls: false,
+            gvn_merges_calls: false,
         };
         profile.module.retain(
             |step| !matches!(step, Step::PromoteObjectArgs),
@@ -214,6 +223,10 @@ mod tests {
                         module: verified.module.clone(),
                         passes: PassOptions {
                             return_data_size_bound: false,
+                            object_module_facts: false,
+                            scalarize_module_facts: false,
+                            sccp_removes_dead_calls: false,
+                            gvn_merges_calls: false,
                         },
                         ..level.profile()
                     }

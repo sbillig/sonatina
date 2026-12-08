@@ -6,7 +6,7 @@ use sonatina_codegen::{
     domtree::DomTree,
     loop_analysis::LoopTree,
     optim::{
-        Pass, Step, gvn::GvnSolver, licm::LicmSolver, pipeline::Pipeline,
+        Pass, PassOptions, Step, gvn::GvnSolver, licm::LicmSolver, pipeline::Pipeline,
         scalar_canonicalize::ScalarCanonicalize, sccp::SccpSolver,
     },
 };
@@ -1341,6 +1341,64 @@ func private %entry(v0.i256) -> i256 {
         "entry should return the stored value after the read-only call:\n{dumped}"
     );
     assert_fast_verified(&parsed.module);
+}
+
+#[test]
+fn object_load_store_reads_module_facts_only_if_the_options_allow() {
+    // Without the module's object facts a call may write any object, so the
+    // load after the call of `%peek` stays.
+    for object_module_facts in [true, false] {
+        let mut parsed = parse_module(
+            r#"
+target = "evm-ethereum-osaka"
+
+type @pair = { i256, i256 };
+
+func private %peek(v0.objref<@pair>) {
+    block0:
+        v1.objref<i256> = obj.proj v0 0.i8;
+        v2.i256 = obj.load v1;
+        return;
+}
+
+func private %entry(v0.i256) -> i256 {
+    block0:
+        v1.objref<@pair> = obj.alloc @pair;
+        v2.objref<i256> = obj.proj v1 0.i8;
+        obj.store v2 v0;
+        call %peek v1;
+        v3.i256 = obj.load v2;
+        return v3;
+}
+"#,
+        )
+        .unwrap_or_else(|errs| panic!("parse failed: {errs:?}"));
+        let entry = find_func_by_name(&parsed.module, "entry");
+
+        let mut pipeline = Pipeline::new();
+        pipeline.add_step(Step::FuncPasses(vec![
+            Pass::AggregateCombine,
+            Pass::ObjectLoadStore,
+            Pass::CfgCleanup,
+        ]));
+        pipeline.run_with(
+            &mut parsed.module,
+            PassOptions {
+                object_module_facts,
+                ..PassOptions::default()
+            },
+        );
+
+        let dumped = parsed
+            .module
+            .func_store
+            .view(entry, |func| FuncWriter::new(entry, func).dump_string());
+        assert_eq!(
+            dumped.contains("obj.load"),
+            !object_module_facts,
+            "{dumped}"
+        );
+    }
 }
 
 #[test]

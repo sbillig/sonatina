@@ -354,6 +354,10 @@ pub struct Inliner {
     pub config: InlinerConfig,
     /// Kept across runs, as a pipeline inlines again after cleanup.
     history: InlineHistory,
+    /// Whether the constant propagation that estimates a callee's body for a
+    /// call's immediate arguments removes dead calls; see
+    /// [`PassOptions::sccp_removes_dead_calls`](crate::optim::PassOptions::sccp_removes_dead_calls).
+    sccp_removes_dead_calls: bool,
 }
 
 impl Inliner {
@@ -361,7 +365,16 @@ impl Inliner {
         Self {
             config,
             history: InlineHistory::default(),
+            sccp_removes_dead_calls: true,
         }
+    }
+
+    /// Sets whether the constant propagation of the inliner's estimates removes dead
+    /// calls, as [`PassOptions::sccp_removes_dead_calls`](crate::optim::PassOptions::sccp_removes_dead_calls)
+    /// sets it for `sccp`.
+    pub fn with_sccp_dead_call_removal(mut self, removes_dead_calls: bool) -> Self {
+        self.sccp_removes_dead_calls = removes_dead_calls;
+        self
     }
 
     pub fn run(&mut self, module: &mut Module) -> InlineStats {
@@ -638,6 +651,7 @@ impl Inliner {
                             local_object_args: local_object_args.as_ref(),
                             object_effects: object_effects.as_ref(),
                             known_args: &known_args,
+                            sccp_removes_dead_calls: self.sccp_removes_dead_calls,
                         },
                         cost::InlineRequest {
                             callee_ref: site.callee,

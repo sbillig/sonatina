@@ -269,7 +269,7 @@ pub(crate) fn compute_arg_invariance(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::optim::{Pass, Pipeline, Step};
+    use crate::optim::{Pass, PassOptions, Pipeline, Step};
     use sonatina_ir::ir_writer::FuncWriter;
     use sonatina_parser::parse_module;
     use sonatina_verifier::{VerificationLevel, VerifierConfig, verify_module};
@@ -371,6 +371,58 @@ block0:
                 !mixed,
                 !mixed,
             );
+        }
+    }
+
+    /// The callee's argument is promoted only from the callers' facts, which
+    /// `scalarize_module_facts` lets the pass read.
+    #[test]
+    fn promotion_reads_module_facts_only_if_the_options_allow() {
+        for scalarize_module_facts in [true, false] {
+            let mut module = parse_module(
+                r#"
+target = "evm-ethereum-osaka"
+func inline(never) private %f(v0.objref<i256>, v1.objref<i256>) -> i256 {
+block0:
+    obj.store v1 22.i256;
+    v2.i256 = obj.load v0;
+    return v2;
+}
+func public %caller() -> i256 {
+block0:
+    v0.objref<i256> = obj.alloc i256;
+    v1.objref<i256> = obj.alloc i256;
+    obj.store v0 11.i256;
+    obj.store v1 33.i256;
+    v2.i256 = call %f v0 v1;
+    return v2;
+}
+"#,
+            )
+            .unwrap()
+            .module;
+            let callee = module
+                .funcs()
+                .into_iter()
+                .find(|&func| module.ctx.func_sig(func, |sig| sig.name() == "f"))
+                .unwrap();
+            let mut pipeline = Pipeline::new();
+            pipeline.add_step(Step::FuncPasses(vec![Pass::AggregateScalarize]));
+            pipeline.run_with(
+                &mut module,
+                PassOptions {
+                    scalarize_module_facts,
+                    ..PassOptions::default()
+                },
+            );
+            module.func_store.view(callee, |func| {
+                let text = FuncWriter::new(callee, func).dump_string();
+                assert_eq!(
+                    text.find("obj.load") < text.find("obj.store"),
+                    scalarize_module_facts,
+                    "{text}"
+                );
+            });
         }
     }
 

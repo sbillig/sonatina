@@ -1041,6 +1041,72 @@ func public %caller(v0.i256, v1.i1) -> (i256, i1) {
 }
 
 #[test]
+fn inline_estimate_removes_dead_calls_only_if_sccp_does() {
+    // The call's immediate argument folds the branch of `%g`, which leaves a
+    // call whose result nothing uses. With the call removed, what is left is
+    // a small leaf helper, which inlines; the estimate follows the policy of
+    // `sccp`.
+    for removes_dead_calls in [true, false] {
+        let source = r#"
+target = "evm-ethereum-london"
+
+func inline(never) private %pure(v0.i256) -> i256 {
+    block0:
+        v1.i256 = add v0 1.i256;
+        return v1;
+}
+
+func private %g(v0.i256) -> i256 {
+    block0:
+        v1.i256 = call %pure v0;
+        v2.i1 = eq v0 0.i256;
+        br v2 block1 block2;
+
+    block1:
+        return 7.i256;
+
+    block2:
+        v3.i256 = mul v0 v0;
+        v4.i256 = add v3 v0;
+        v5.i256 = mul v4 v3;
+        return v5;
+}
+
+func public %caller() {
+    block0:
+        v0.i256 = call %g 0.i256;
+        evm_sstore 0.i256 v0;
+        return;
+}
+"#;
+        let mut parsed = sonatina_parser::parse_module(source)
+            .unwrap_or_else(|errs| panic!("parse failed: {errs:?}"));
+        let module = &mut parsed.module;
+        func_behavior::analyze_module(module);
+
+        let cfg = InlinerConfig {
+            enable_full_inliner: true,
+            max_single_use_caller_insts: 0,
+            max_inlinee_blocks: 64,
+            max_inlinee_insts: 256,
+            small_function_block_limit: 2,
+            small_function_inst_limit: 3,
+            inline_threshold: -1000,
+            inline_threshold_cold: -1000,
+            ..Default::default()
+        };
+        Inliner::new(cfg)
+            .with_sccp_dead_call_removal(removes_dead_calls)
+            .run(module);
+        assert_module_verified(module);
+
+        let dumped = dump_module(module);
+        let caller = dumped.split("func public %caller").nth(1).unwrap();
+        assert_eq!(caller.contains("call %g"), !removes_dead_calls, "{dumped}");
+    }
+}
+
+#[test]
 fn full_inliner_respects_growth_budget() {
     let source = r#"
 target = "evm-ethereum-london"

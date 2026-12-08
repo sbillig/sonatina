@@ -16,7 +16,7 @@ use sonatina_triple::Architecture;
 use crate::{
     liveness::{InstLiveness, Liveness},
     object::lowering::{MachinePassKind, StepKind},
-    optim::steps::StepRecorder,
+    optim::{PassOptions, steps::StepRecorder},
 };
 
 use super::{
@@ -276,18 +276,21 @@ impl ObjectAggregateAbi {
     /// If `recorder` records, each of the five rewrites is a pass of it,
     /// `ObjOutParam`, `ObjByvalAbi`, `ObjAbiElide`, `ObjLoadStore` and
     /// `ObjLower`, empty where the rewrite does not run: the analyses between
-    /// them change no function.
+    /// them change no function. `ObjLoadStore` runs only if `cleanup` and
+    /// `options.object_module_facts`, as it has no form without the module's
+    /// facts.
     pub(crate) fn lower_to_memory(
         &mut self,
         module: &Module,
         cleanup: bool,
+        options: PassOptions,
         mut recorder: Option<&mut StepRecorder>,
     ) -> Result<(), String> {
         let outputs = self.run_with_synthetic_out_args(module, cleanup, recorder.as_deref_mut())?;
         let mut facts = ModuleObjectFacts::compute(module).with_outputs(module, &outputs);
         let kind = (MachinePassKind::ObjLoadStore, StepKind::ObjLoadStore);
         StepRecorder::run_module_pass(recorder.as_deref_mut(), module, kind, || {
-            if cleanup {
+            if cleanup && options.object_module_facts {
                 module.func_store.par_for_each(|func_ref, func| {
                     ObjectLoadStore::default().run_for_func(
                         func_ref,
@@ -2856,7 +2859,8 @@ block0:
                 func.rebuild_users();
             });
             assert!(verify_module(&module, &config).is_ok());
-            abi.lower_to_memory(&module, cleanup, None).unwrap();
+            abi.lower_to_memory(&module, cleanup, PassOptions::default(), None)
+                .unwrap();
             assert!(verify_module(&module, &config).is_ok());
             module.func_store.view(make, |func| {
                 let text = FuncWriter::new(make, func).dump_string();
@@ -4619,5 +4623,48 @@ object @Contract {
             lookup_func(&module, "__fe_contract_runtime_root_C"),
         )
         .expect("prepare should succeed");
+    }
+
+    /// Without [`PassOptions::object_module_facts`], the object load/store
+    /// between the ABI rewrites and the lowering does not run, so a read of
+    /// an object after a call that only reads it stays a memory load.
+    #[test]
+    fn section_object_load_store_needs_module_facts() {
+        for object_module_facts in [true, false] {
+            let module = parse_test_module(
+                r#"
+target = "evm-ethereum-osaka"
+type @pair = { i256, i256 };
+func private %peek(v0.objref<@pair>) {
+block0:
+    v1.objref<i256> = obj.proj v0 0.i8;
+    v2.i256 = obj.load v1;
+    return;
+}
+func private %entry(v0.i256) -> i256 {
+block0:
+    v1.objref<@pair> = obj.alloc @pair;
+    v2.objref<i256> = obj.proj v1 0.i8;
+    obj.store v2 v0;
+    call %peek v1;
+    v3.i256 = obj.load v2;
+    return v3;
+}
+"#,
+            );
+            ObjectAggregateAbi::default()
+                .lower_to_memory(
+                    &module,
+                    true,
+                    PassOptions {
+                        object_module_facts,
+                        ..PassOptions::default()
+                    },
+                    None,
+                )
+                .unwrap();
+            let dumped = dump_func_by_name(&module, "entry");
+            assert_eq!(dumped.contains("mload"), !object_module_facts, "{dumped}");
+        }
     }
 }
