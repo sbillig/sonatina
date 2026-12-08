@@ -68,7 +68,7 @@ impl Profile {
     /// passes held to what the proofs check: the range analysis does not
     /// bound the return data size, which the proofs do not assume,
     /// `object_load_store` and `aggregate_scalarize` read no module facts,
-    /// `sccp` removes no call and `gvn` merges none.
+    /// `sccp` removes no call and `gvn` merges no call and no object read.
     ///
     /// A pass whose checker runs only on the EVM section pipeline leaves the
     /// module schedule by joining the passes of the `retain` below.
@@ -81,6 +81,7 @@ impl Profile {
             scalarize_module_facts: false,
             sccp_removes_dead_calls: false,
             gvn_merges_calls: false,
+            gvn_merges_object_reads: false,
         };
         profile.module.retain(
             |step| !matches!(step, Step::PromoteObjectArgs),
@@ -227,6 +228,7 @@ mod tests {
                             scalarize_module_facts: false,
                             sccp_removes_dead_calls: false,
                             gvn_merges_calls: false,
+                            gvn_merges_object_reads: false,
                         },
                         ..level.profile()
                     }

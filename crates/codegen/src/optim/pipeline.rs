@@ -183,6 +183,10 @@ pub struct PassOptions {
     /// Without this every call gets a class of its own, as an instruction
     /// with an effect does.
     pub gvn_merges_calls: bool,
+    /// `gvn` gives a read of an object the class of an equal earlier read when
+    /// nothing between them may write it. Without this every object read gets
+    /// a class of its own, as a call does without `gvn_merges_calls`.
+    pub gvn_merges_object_reads: bool,
 }
 
 impl Default for PassOptions {
@@ -193,6 +197,7 @@ impl Default for PassOptions {
             scalarize_module_facts: true,
             sccp_removes_dead_calls: true,
             gvn_merges_calls: true,
+            gvn_merges_object_reads: true,
         }
     }
 }
@@ -1542,17 +1547,20 @@ fn run_pass(
                 ctx.domtree.compute(&ctx.cfg);
             }
             let mut solver = GvnSolver::new().with_call_merging(options.gvn_merges_calls);
-            let mut object_memory = ObjectMemoryAnalysis::default();
-            let func_local_object_args = func_ref
-                .and_then(|func_ref| local_object_args.and_then(|args| args.get(&func_ref)));
-            object_memory.compute(func, func_local_object_args, object_effects);
+            let object_memory = options.gvn_merges_object_reads.then(|| {
+                let mut object_memory = ObjectMemoryAnalysis::default();
+                let func_local_object_args = func_ref
+                    .and_then(|func_ref| local_object_args.and_then(|args| args.get(&func_ref)));
+                object_memory.compute(func, func_local_object_args, object_effects);
+                object_memory
+            });
             {
                 let _span = trace_span!("sonatina.optim.pipeline.gvn.solve").entered();
                 solver.run_with_steps(
                     func,
                     &mut ctx.cfg,
                     &mut ctx.domtree,
-                    Some(&object_memory),
+                    object_memory.as_ref(),
                     log.as_deref_mut(),
                 )
             }
@@ -1727,6 +1735,36 @@ func public %f(v0.i256) -> i256 {
             );
             let calls = if gvn_merges_calls { 1 } else { 2 };
             assert_eq!(text.matches("call %inc").count(), calls, "{text}");
+        }
+    }
+
+    /// Without [`PassOptions::gvn_merges_object_reads`], `gvn` keeps both of
+    /// two reads of an object that nothing writes between them.
+    #[test]
+    fn gvn_object_read_merging_is_a_pass_option() {
+        for gvn_merges_object_reads in [true, false] {
+            let text = run_passes_and_dump_f(
+                r#"
+target = "evm-ethereum-osaka"
+
+func private %f(v0.i256) -> i256 {
+    block0:
+        v1.objref<i256> = obj.alloc i256;
+        obj.store v1 v0;
+        v2.i256 = obj.load v1;
+        v3.i256 = obj.load v1;
+        v4.i256 = add v2 v3;
+        return v4;
+}
+"#,
+                &[Pass::Gvn],
+                PassOptions {
+                    gvn_merges_object_reads,
+                    ..PassOptions::default()
+                },
+            );
+            let loads = if gvn_merges_object_reads { 0 } else { 2 };
+            assert_eq!(text.matches("obj.load").count(), loads, "{text}");
         }
     }
 
