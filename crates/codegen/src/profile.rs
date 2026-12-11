@@ -96,7 +96,13 @@ impl Profile {
             |pass| {
                 !matches!(
                     pass,
-                    Pass::BitScan | Pass::CodeSink | Pass::LoopUnrollSmall | Pass::MergeIndexChecks
+                    Pass::BitScan
+                        | Pass::CodeSink
+                        | Pass::LoopUnrollSmall
+                        | Pass::MergeIndexChecks
+                        | Pass::LoadStore
+                        | Pass::Licm
+                        | Pass::ScalarCanonicalize
                 )
             },
         );
@@ -196,7 +202,13 @@ mod tests {
             let unchecked = |pass: &Pass| {
                 matches!(
                     pass,
-                    Pass::BitScan | Pass::CodeSink | Pass::LoopUnrollSmall | Pass::MergeIndexChecks
+                    Pass::BitScan
+                        | Pass::CodeSink
+                        | Pass::LoopUnrollSmall
+                        | Pass::MergeIndexChecks
+                        | Pass::LoadStore
+                        | Pass::Licm
+                        | Pass::ScalarCanonicalize
                 )
             };
             let expected: Vec<_> = schedule(&level.profile())
