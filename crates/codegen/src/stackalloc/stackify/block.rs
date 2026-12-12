@@ -309,6 +309,67 @@ impl<'d, 'a, 'ctx, O: StackifyObserver> BlockPlanner<'d, 'a, 'ctx, O> {
         }
     }
 
+    fn jump_table_common_arm_top_operand(
+        &self,
+        scrutinee: ValueId,
+        table: &[(ValueId, BlockId)],
+        default: BlockId,
+    ) -> Option<ValueId> {
+        let ctx = self.driver.ctx();
+        let reach = ctx.reach.dup_max.min(ctx.reach.swap_max);
+        let canon_scrutinee = ctx.canonicalize_value(scrutinee);
+
+        let mut seen = SmallVec::<[BlockId; 16]>::new();
+        let mut votes: SmallVec<[(ValueId, usize); 8]> = SmallVec::new();
+
+        for dest in table
+            .iter()
+            .map(|&(_, dest)| dest)
+            .chain(std::iter::once(default))
+        {
+            if seen.contains(&dest) {
+                continue;
+            }
+            seen.push(dest);
+
+            let mut arm_first: Option<ValueId> = None;
+            for arm_inst in ctx.func.layout.iter_inst(dest) {
+                if ctx.func.dfg.is_phi(arm_inst) {
+                    continue;
+                }
+                let mut found: Option<ValueId> = None;
+                ctx.func.dfg.inst(arm_inst).for_each_value(&mut |val| {
+                    if found.is_some() || ctx.func.dfg.value_is_imm(val) {
+                        return;
+                    }
+                    let cv = ctx.canonicalize_value(val);
+                    if cv != canon_scrutinee
+                        && !ctx.func.dfg.value_is_imm(cv)
+                        && self.state.stack.find_reachable_value(cv, reach).is_some()
+                    {
+                        found = Some(cv);
+                    }
+                });
+                if found.is_some() {
+                    arm_first = found;
+                    break;
+                }
+            }
+
+            if let Some(v) = arm_first {
+                if let Some((_, count)) = votes.iter_mut().find(|(cand, _)| *cand == v) {
+                    *count += 1;
+                } else {
+                    votes.push((v, 1));
+                }
+            }
+        }
+
+        let distinct_targets = seen.len();
+        let (best_val, best_votes) = votes.into_iter().max_by_key(|&(_, count)| count)?;
+        (best_votes >= 2 && best_votes * 2 >= distinct_targets).then_some(best_val)
+    }
+
     fn plan_br_table(
         &mut self,
         inst: InstId,
@@ -321,17 +382,31 @@ impl<'d, 'a, 'ctx, O: StackifyObserver> BlockPlanner<'d, 'a, 'ctx, O> {
         {
             self.driver.mark_jump_table(inst);
             let after_cleanup_len = self.driver.pre_actions_len(inst);
-            let consume_last_use = self
+            let mut consume_last_use = self
                 .state
                 .uses
                 .last_uses_in(self.driver.ctx(), &[scrutinee]);
             self.rescue_reachability(inst, &[scrutinee]);
+            let hot_arm_val = self.jump_table_common_arm_top_operand(scrutinee, &table, default);
             self.driver.with_planner(
                 &mut self.state.stack,
                 &mut self.state.free_slots,
                 PlannerActionSink::Pre(inst),
                 |planner| {
-                    planner.prepare_operands(&[scrutinee], &consume_last_use, &BitSet::default());
+                    if let Some(hot_val) = hot_arm_val {
+                        consume_last_use.insert(hot_val);
+                        planner.prepare_operands(
+                            &[scrutinee, hot_val],
+                            &consume_last_use,
+                            &BitSet::default(),
+                        );
+                    } else {
+                        planner.prepare_operands(
+                            &[scrutinee],
+                            &consume_last_use,
+                            &BitSet::default(),
+                        );
+                    }
                 },
             );
             {

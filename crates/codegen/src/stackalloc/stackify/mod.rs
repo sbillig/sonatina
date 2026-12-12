@@ -728,4 +728,79 @@ block3:
             );
         });
     }
+
+    #[test]
+    fn jump_table_places_common_arm_operand_under_scrutinee() {
+        let parsed = parse_module(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %f(v0.i256, v1.i256, v2.i256) -> i256 {
+block0:
+    v3.i256 = and v0 7.i256;
+    br_table v3 block8 (0.i256 block1) (1.i256 block2) (2.i256 block3) (3.i256 block4) (4.i256 block5) (5.i256 block6) (6.i256 block7);
+
+block1:
+    mstore 40.i256 v2 i256;
+    jump block9;
+
+block2:
+    mstore 40.i256 v2 i256;
+    jump block9;
+
+block3:
+    mstore 40.i256 v2 i256;
+    jump block9;
+
+block4:
+    mstore 40.i256 v2 i256;
+    jump block9;
+
+block5:
+    mstore 40.i256 v2 i256;
+    jump block9;
+
+block6:
+    mstore 40.i256 v2 i256;
+    jump block9;
+
+block7:
+    mstore 40.i256 v2 i256;
+    jump block9;
+
+block8:
+    mstore 40.i256 v2 i256;
+    jump block9;
+
+block9:
+    return v1;
+}
+"#,
+        )
+        .expect("module parses");
+
+        let func_ref = parsed.module.funcs()[0];
+        let v2 = parsed.debug.value(func_ref, "v2").expect("v2");
+        parsed.module.func_store.modify(func_ref, |function| {
+            let mut cfg = ControlFlowGraph::new();
+            cfg.compute(function);
+            let mut dom = DomTree::new();
+            dom.compute(&cfg);
+            let mut liveness = Liveness::new();
+            liveness.compute(function, &cfg);
+
+            let alloc = StackifyBuilder::new(function, &cfg, &dom, &liveness, 16)
+                .with_jump_tables(true)
+                .with_entry_stack_record(true)
+                .compute();
+
+            let arm1 = function.layout.iter_block().nth(1).expect("block1 exists");
+            assert_eq!(
+                alloc.entry_stacks[arm1].first(),
+                Some(&crate::stackalloc::StackItem::Value(v2)),
+                "expected jump-table arm1 to enter with common arm operand v2 on TOS: {:?}",
+                alloc.entry_stacks[arm1],
+            );
+        });
+    }
 }
