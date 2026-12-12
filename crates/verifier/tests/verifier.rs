@@ -1,7 +1,13 @@
 use sonatina_ir::{
-    InstDowncastMut, Linkage, Signature, Type, Value, ValueId,
+    Function, GlobalVariableData, I256, Immediate, InstDowncastMut, InstId, Linkage, Signature,
+    Type, Value, ValueId,
     builder::ModuleBuilder,
-    inst::{arith::Add, control_flow::BrTable, data::Gep},
+    global_variable::GvInitializer,
+    inst::{
+        arith::Add,
+        control_flow::BrTable,
+        data::{Gep, Mload, Mstore},
+    },
     ir_writer::ModuleWriter,
     isa::{evm::Evm, wasm32::Wasm32},
     module::{FuncRef, ModuleCtx},
@@ -10,26 +16,26 @@ use sonatina_ir::{
 use sonatina_parser::parse_module;
 use sonatina_triple::TargetTriple;
 use sonatina_verifier::{
-    DiagnosticCode, ModuleBuilderVerifyExt, ParseVerifyError, VerificationLevel, VerifierConfig,
-    build_and_verify, parse_and_verify_module, verify_function_signature, verify_module,
-    verify_module_invariants,
+    DiagnosticCode, ModuleBuilderVerifyExt, ParseVerifyError, VerificationLevel,
+    VerificationReport, VerifierConfig, build_and_verify, parse_and_verify_module,
+    verify_function_signature, verify_module, verify_module_invariants,
 };
 
-fn has_code(report: &sonatina_verifier::VerificationReport, code: &str) -> bool {
+fn has_code(report: &VerificationReport, code: &str) -> bool {
     report
         .diagnostics
         .iter()
         .any(|diagnostic| diagnostic.code.as_str() == code)
 }
 
-fn has_message(report: &sonatina_verifier::VerificationReport, message: &str) -> bool {
+fn has_message(report: &VerificationReport, message: &str) -> bool {
     report
         .diagnostics
         .iter()
         .any(|diagnostic| diagnostic.message == message)
 }
 
-fn diagnostic_fingerprint(report: &sonatina_verifier::VerificationReport) -> Vec<String> {
+fn diagnostic_fingerprint(report: &VerificationReport) -> Vec<String> {
     report
         .diagnostics
         .iter()
@@ -2106,7 +2112,8 @@ func public %cache() -> i32 {
         v2.i32 = ptr_to_int $G1 i32;
         v3.i32 = add v0 v1;
         v4.i32 = add v3 v2;
-        return v4;
+        v5.i32 = add v4 zero.i32;
+        return v5;
 }
 "#;
 
@@ -2115,6 +2122,10 @@ func public %cache() -> i32 {
     let func_ref = module.funcs()[0];
 
     module.func_store.modify(func_ref, |func| {
+        let zero = func.dfg.zeros[&Type::I32];
+        func.dfg.make_value(Value::Zero { ty: Type::I32 });
+        func.dfg.zeros.insert(Type::I64, zero);
+
         let imm10 = 10i32.into();
         let imm20 = 20i32.into();
         let val10 = *func
@@ -2161,6 +2172,10 @@ func public %cache() -> i32 {
     assert!(
         has_code(&report1, "IR0703"),
         "expected IR0703, got {report1}"
+    );
+    assert!(
+        has_code(&report1, "IR0704"),
+        "expected IR0704, got {report1}"
     );
     assert_eq!(
         diagnostic_fingerprint(&report1),
@@ -2474,6 +2489,43 @@ block0:
 }
 
 #[test]
+fn enum_tag_immediates_of_non_enums_are_rejected() {
+    let src = r#"
+target = "evm-ethereum-osaka"
+
+type @pair = { i256, i256 };
+
+func private %f() -> unit {
+block0:
+    return;
+}
+"#;
+
+    let module = parse_module(src).expect("module should parse").module;
+    let func_ref = module.funcs()[0];
+    let pair = module
+        .ctx
+        .with_ty_store(|store| store.lookup_struct("pair"))
+        .unwrap();
+    for enum_ty in [pair, next_missing_compound_ref(&module)] {
+        module.func_store.modify(func_ref, |func| {
+            func.dfg.make_imm_value(Immediate::EnumTag {
+                enum_ty,
+                value: I256::zero(),
+            })
+        });
+    }
+
+    let report = verify_module(&module, &VerifierConfig::for_level(VerificationLevel::Fast));
+    let invalid = report
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == DiagnosticCode::InvalidTypeRef)
+        .count();
+    assert_eq!(invalid, 2, "{report}");
+}
+
+#[test]
 fn detached_dfg_block_is_reported_when_disallowed() {
     let src = r#"
 target = "evm-ethereum-london"
@@ -2565,6 +2617,191 @@ func public %entry(v0.i32, v1.i32) -> i32 {
     let report = verify_module(&module, &cfg);
 
     assert!(has_code(&report, "IR0001"), "expected IR0001, got {report}");
+}
+
+/// Verifies, at `Standard` and at `Full`, an EVM module with the `header`
+/// lines whose `%entry(v0.i256)` runs `body`, after `edit` has changed the
+/// first instruction of `body`.
+fn verify_edited_evm_entry(
+    header: &str,
+    body: &str,
+    edit: impl FnOnce(&mut Function, InstId),
+) -> [(VerificationLevel, VerificationReport); 2] {
+    let src = format!(
+        r#"
+target = "evm-ethereum-osaka"
+{header}
+func public %entry(v0.i256) {{
+    block0:
+        {body}
+}}
+"#
+    );
+    let module = parse_module(&src).expect("module should parse").module;
+    module.func_store.modify(module.funcs()[0], |func| {
+        let block = func.layout.entry_block().expect("entry block should exist");
+        let inst = func.layout.first_inst_of(block).expect("body should exist");
+        edit(func, inst);
+    });
+    [VerificationLevel::Standard, VerificationLevel::Full].map(|level| {
+        (
+            level,
+            verify_module(&module, &VerifierConfig::for_level(level)),
+        )
+    })
+}
+
+/// Gives the `mload` or `mstore` `inst` a function type, which has no size.
+fn set_function_type(func: &mut Function, inst: InstId) {
+    let func_ty = func
+        .ctx()
+        .with_ty_store_mut(|store| store.make_func(&[], &[]));
+    let is = func.inst_set();
+    if let Some(load) = <&mut Mload as InstDowncastMut>::downcast_mut(is, func.dfg.inst_mut(inst)) {
+        *load.ty_mut() = func_ty;
+    } else {
+        let store = <&mut Mstore as InstDowncastMut>::downcast_mut(is, func.dfg.inst_mut(inst))
+            .expect("the instruction should be mload or mstore");
+        *store.ty_mut() = func_ty;
+    }
+}
+
+const EVM_REGION_HEADERS: [&str; 2] = ["", "evm_fixed_memory_limit = 0x400"];
+
+#[test]
+fn evm_region_check_tolerates_missing_operands() {
+    for header in EVM_REGION_HEADERS {
+        // The operand at `index` becomes a value outside the DFG.
+        for (body, index) in [
+            ("evm_return 0.i256 32.i256;", 0),
+            ("evm_revert 0.i256 32.i256;", 1),
+            ("evm_mcopy 0.i256 32.i256 32.i256;\n        return;", 2),
+            ("memcopy 0.i256 32.i256 32.i256;\n        return;", 2),
+            (
+                "v1.i256 = evm_mload_bytes 0.i256 32.i256;\n        return;",
+                1,
+            ),
+        ] {
+            let reports = verify_edited_evm_entry(header, body, |func, inst| {
+                let missing = ValueId::from_u32(func.dfg.values.len() as u32 + 1000);
+                let mut operand = 0;
+                func.dfg.inst_mut(inst).for_each_value_mut(&mut |value| {
+                    if operand == index {
+                        *value = missing;
+                    }
+                    operand += 1;
+                });
+            });
+            for (level, report) in reports {
+                assert!(
+                    has_code(&report, "IR0001"),
+                    "{level:?} `{header}` `{body}`: expected IR0001, got {report}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn evm_region_check_tolerates_deleted_results() {
+    for header in EVM_REGION_HEADERS {
+        for body in [
+            "v1.i256 = evm_calldata_load 0.i256;\n        return;",
+            "v1.i256 = evm_calldata_load 0.i256;\n        evm_return 0.i256 32.i256;",
+        ] {
+            let reports = verify_edited_evm_entry(header, body, |func, inst| {
+                let result = func
+                    .dfg
+                    .inst_result(inst)
+                    .expect("evm_calldata_load should have a result");
+                func.dfg.delete_value(result);
+            });
+            for (level, report) in reports {
+                assert!(
+                    has_code(&report, "IR0701"),
+                    "{level:?} `{header}` `{body}`: expected IR0701, got {report}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn evm_region_check_tolerates_unstorable_memory_types() {
+    for header in EVM_REGION_HEADERS {
+        for body in [
+            "v1.i256 = mload 0.i256 i256;\n        return;",
+            "mstore 0.i256 v0 i256;\n        evm_return 0.i256 32.i256;",
+        ] {
+            for (level, report) in verify_edited_evm_entry(header, body, set_function_type) {
+                assert!(
+                    has_code(&report, "IR0605"),
+                    "{level:?} `{header}` `{body}`: expected IR0605, got {report}"
+                );
+            }
+        }
+    }
+}
+
+/// Both instructions leave the region, and the `mload`, of a function type,
+/// fails its type rules. A module that declares a limit skips only the
+/// `mload`; one that declares none skips the function, since the payload
+/// classifier reads whole halt blocks.
+#[test]
+fn evm_region_check_skips_ill_typed_instructions() {
+    let body =
+        "v1.i256 = mload 2048.i256 i256;\n        mstore 2048.i256 v0 i256;\n        return;";
+    for (header, expected) in [("evm_fixed_memory_limit = 0x400", 1), ("", 0)] {
+        for (level, report) in verify_edited_evm_entry(header, body, set_function_type) {
+            let fixed_memory = report
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == DiagnosticCode::EvmFixedMemoryOutOfBounds)
+                .count();
+            assert!(
+                has_code(&report, "IR0605") && fixed_memory == expected,
+                "{level:?} `{header}`: expected IR0605 and {expected} IR0612, got {report}"
+            );
+        }
+    }
+}
+
+/// The deleted `evm_calldata_load` result skips the region check even when
+/// the `mload` type error has filled the report.
+#[test]
+fn evm_region_check_counts_errors_past_max_diagnostics() {
+    let src = r#"
+target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x400
+func public %entry() {
+    block0:
+        v0.i256 = mload 2048.i256 i256;
+        v1.i256 = evm_calldata_load 0.i256;
+        return;
+}
+"#;
+    let module = parse_module(src).expect("module should parse").module;
+    module.func_store.modify(module.funcs()[0], |func| {
+        let block = func.layout.entry_block().expect("entry block should exist");
+        let load = func
+            .layout
+            .first_inst_of(block)
+            .expect("mload should exist");
+        set_function_type(func, load);
+        let calldata_load = func
+            .layout
+            .next_inst_of(load)
+            .expect("evm_calldata_load should exist");
+        let result = func
+            .dfg
+            .inst_result(calldata_load)
+            .expect("result should exist");
+        func.dfg.delete_value(result);
+    });
+    let mut cfg = VerifierConfig::for_level(VerificationLevel::Standard);
+    cfg.max_diagnostics = 1;
+    let report = verify_module(&module, &cfg);
+    assert!(has_code(&report, "IR0605"), "expected IR0605, got {report}");
 }
 
 #[test]
@@ -3928,6 +4165,61 @@ func public %f(v0.*i8, v1.i256) -> i256 {{
             "length {len} expected IR0614, got:\n{report}"
         );
     }
+}
+
+#[test]
+fn enum_tag_immediates_must_be_variant_indices() {
+    // Enum lowering truncates a tag to its enum's tag type, so `2.enumtag(@E)`
+    // would become a second `0.i1` key.
+    let cfg = VerifierConfig::for_level(VerificationLevel::Fast);
+    let source = |tag: &str| {
+        format!(
+            r#"
+target = "evm-ethereum-osaka"
+type @E = enum {{ #A, #B }};
+func private %f(v0.enumtag(@E)) -> i256 {{
+    block0:
+        br_table v0 block3 (0.enumtag(@E) block1) ({tag}.enumtag(@E) block2);
+    block1:
+        return 1.i256;
+    block2:
+        return 2.i256;
+    block3:
+        return 3.i256;
+}}
+"#
+        )
+    };
+    assert!(parse_and_verify_module(&source("1"), &cfg).is_ok());
+    for tag in ["2", "-1"] {
+        let Err(ParseVerifyError::Verify(report)) = parse_and_verify_module(&source(tag), &cfg)
+        else {
+            panic!("tag {tag} must be rejected");
+        };
+        assert!(
+            has_code(&report, "IR0615"),
+            "tag {tag} expected IR0615, got:\n{report}"
+        );
+    }
+
+    let module = parse_module(&source("1")).unwrap().module;
+    let enum_ty = module
+        .ctx
+        .with_ty_store(|store| store.lookup_enum("E"))
+        .unwrap();
+    module.ctx.with_gv_store_mut(|store| {
+        store.make_gv(GlobalVariableData::constant(
+            "tag".to_string(),
+            Type::EnumTag(enum_ty),
+            Linkage::Private,
+            GvInitializer::Immediate(Immediate::EnumTag {
+                enum_ty,
+                value: I256::from(2),
+            }),
+        ))
+    });
+    let report = verify_module(&module, &cfg);
+    assert!(has_code(&report, "IR0615"), "{report}");
 }
 
 #[test]

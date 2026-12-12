@@ -1,5 +1,5 @@
 use sonatina_ir::{
-    BlockId, GlobalVariableRef, Immediate, Inst, InstArity, InstId, Type, ValueId,
+    BlockId, GlobalVariableRef, Immediate, Inst, InstArity, InstId, Type, Value, ValueId,
     inst::{data::SymbolRef, downcast},
     isa::evm::terminal_payload::terminal_payload_insts,
     module::FuncRef,
@@ -7,7 +7,6 @@ use sonatina_ir::{
     visitor::Visitor,
 };
 
-use rustc_hash::FxHashSet;
 use sonatina_triple::Architecture;
 
 use crate::diagnostic::{Diagnostic, DiagnosticCode, Location};
@@ -19,17 +18,7 @@ mod dispatch;
 
 impl FunctionVerifier<'_> {
     pub(super) fn check_type_rules(&mut self) {
-        let mut insts: Vec<_> = self
-            .block_order
-            .iter()
-            .flat_map(|block| {
-                self.block_to_insts
-                    .get(block)
-                    .into_iter()
-                    .flatten()
-                    .copied()
-            })
-            .collect();
+        let mut insts = self.layout_insts();
 
         if !self.cfg.allow_detached_entities {
             let mut detached: Vec<_> = self
@@ -42,26 +31,44 @@ impl FunctionVerifier<'_> {
             insts.extend(detached);
         }
 
-        // The fixed region a module declares, or the `[0, 0xa0)` an EVM module
-        // that declares none gets, which the payload of a halt may leave
-        // (`docs/memory.md`, E2).
-        let limit = self.ctx.evm_fixed_memory_limit();
-        let undeclared_evm = limit.is_none() && self.ctx.triple.architecture == Architecture::Evm;
-        let payload = if undeclared_evm {
-            terminal_payload_insts(self.func)
-        } else {
-            FxHashSet::default()
-        };
         for inst_id in insts {
             let Some(inst) = self.func.dfg.get_inst(inst_id) else {
                 continue;
             };
-
+            let errors = self.errors;
             self.verify_inst_type(inst_id, inst);
-            if let Some(limit) = limit {
-                self.verify_evm_fixed_memory_access(inst_id, limit, true);
-            } else if undeclared_evm && !payload.contains(&inst_id) {
-                self.verify_evm_fixed_memory_access(inst_id, 0xa0, false);
+            if self.errors > errors {
+                self.type_rejected.insert(inst_id);
+                self.type_errors += self.errors - errors;
+            }
+        }
+    }
+
+    /// Checks the fixed region a module declares, or the `[0, 0xa0)` an EVM
+    /// module that declares none gets, which the payload of a halt may leave
+    /// (`docs/memory.md`, E2). The rule reads instruction effects, which assume
+    /// a well-formed function and a well-typed instruction, so it skips a
+    /// function with any error outside the type rules, and an instruction
+    /// whose own type rules failed. In a module that declares no limit, the
+    /// payload classifier reads whole halt blocks, so a type error anywhere
+    /// skips the function.
+    pub(super) fn check_evm_fixed_memory(&mut self) {
+        if self.errors > self.type_errors {
+            return;
+        }
+        if let Some(limit) = self.ctx.evm_fixed_memory_limit() {
+            for inst_id in self.layout_insts() {
+                if !self.type_rejected.contains(&inst_id) {
+                    self.verify_evm_fixed_memory_access(inst_id, limit, true);
+                }
+            }
+        } else if self.type_rejected.is_empty() && self.ctx.triple.architecture == Architecture::Evm
+        {
+            let payload = terminal_payload_insts(self.func);
+            for inst_id in self.layout_insts() {
+                if !payload.contains(&inst_id) {
+                    self.verify_evm_fixed_memory_access(inst_id, 0xa0, false);
+                }
             }
         }
     }
@@ -71,8 +78,10 @@ impl FunctionVerifier<'_> {
             if let Some(imm) = self.value_imm(value) {
                 return Some(imm);
             }
-            let inst_id = self.func.dfg.value_inst(value)?;
-            let inst = self.func.dfg.inst(inst_id);
+            let Value::Inst { inst, .. } = self.func.dfg.get_value(value)? else {
+                return None;
+            };
+            let inst = self.func.dfg.get_inst(*inst)?;
             if let Some(i2p) =
                 downcast::<&sonatina_ir::inst::cast::IntToPtr>(self.ctx.inst_set, inst)
             {

@@ -266,6 +266,117 @@ block0:
 }
 
 #[test]
+fn narrow_zero_compares_at_its_width() {
+    // Legalized, `zero.i8` is the same word as `zero.i256`, but the signed
+    // compare must still read it as an `i8`: 0 > -1 is true, 0 > 255 is false.
+    assert_i64_cases(
+        r#"func public %compare_narrow_zero() -> i64 {
+block0:
+    v0.i256 = evm_calldata_size;
+    v1.i256 = sub v0 1.i256;
+    v2.i256 = add zero.i256 v1;
+    v3.i8 = trunc v2 i8;
+    v4.i1 = sgt zero.i8 v3;
+    v5.i1 = gt zero.i8 v3;
+    v6.i64 = zext v4 i64;
+    v7.i64 = zext v5 i64;
+    v8.i64 = shl 1.i64 v7;
+    v9.i64 = or v6 v8;
+    return v9;
+}
+"#,
+        &[("compare_narrow_zero", 1)],
+    );
+}
+
+#[test]
+fn enum_tag_dispatch_runs_at_all_cleanup_profiles() {
+    // Enum lowering turns `0.enumtag(@R)` into the `0.i1` that block8 already
+    // holds. If the dispatch key stays a second `0.i1` value, GVN finds no
+    // key congruent to the `Ok` tag it infers in block4 and drops block6.
+    // The IR pipeline would fold the dispatch, so only the backend runs.
+    let source = r#"
+target = "evm-ethereum-osaka"
+
+type @R = enum {
+    #Ok(i256),
+    #Err(i256),
+};
+
+func public %f(v0.i256) -> i256 {
+block0:
+    v1.i1 = lt v0 10.i256;
+    br v1 block1 block2;
+
+block1:
+    v2.@R = enum.make @R #Ok v0;
+    jump block3;
+
+block2:
+    v3.@R = enum.make @R #Err v0;
+    jump block3;
+
+block3:
+    v4.@R = phi (v2 block1) (v3 block2);
+    v5.i1 = enum.is_variant v4 #Ok;
+    br v5 block4 block5;
+
+block4:
+    v6.enumtag(@R) = enum.tag v4;
+    br_table v6 (0.enumtag(@R) block6) (1.enumtag(@R) block7);
+
+block5:
+    jump block8;
+
+block6:
+    jump block8;
+
+block7:
+    jump block8;
+
+block8:
+    v7.i256 = phi (2.i256 block5) (0.i256 block6) (1.i256 block7);
+    v8.i1 = phi (1.i1 block5) (0.i1 block6) (1.i1 block7);
+    v9.i256 = zext v8 i256;
+    v10.i256 = add v7 v9;
+    return v10;
+}
+
+func public %entry() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = call %f v0;
+    mstore 0.i256 v1 i256;
+    evm_return 0.i256 32.i256;
+}
+
+object @Contract { section runtime { entry %entry; } }
+"#;
+    for profile in [
+        LateCleanupProfile::Off,
+        LateCleanupProfile::Speed,
+        LateCleanupProfile::Size,
+    ] {
+        let mut harness = EvmHarness::runtime_with_profile(source, profile);
+        for (input, expected) in [(5u8, 0u8), (15, 3)] {
+            let result = harness.call(&IrU256::from(input).to_big_endian());
+            let ExecutionResult::Success {
+                output: Output::Call(actual),
+                ..
+            } = result
+            else {
+                panic!("{profile:?}, f({input}): {result:?}");
+            };
+            assert_eq!(
+                actual.as_ref(),
+                IrU256::from(expected).to_big_endian(),
+                "{profile:?}, f({input})"
+            );
+        }
+    }
+}
+
+#[test]
 fn fresh_aggregate_routes_run_and_fold_at_all_levels() {
     assert_i64_cases(alias_execution::FRESH_SOURCE, alias_execution::FRESH_CASES);
     // The optimized module, folded once more: what the final IR starts from.
@@ -1742,9 +1853,11 @@ fn aggregate_const_loads_execute_at_all_optimization_levels() {
 fn assert_const_data_cases(functions: &str, cases: &[(&str, bool, [u64; 2])]) {
     let size = cases.len() * 32;
     let limit = PAYLOAD + size;
+    // The target line is matched without its line ending: the file may be checked out with CRLF.
+    let target = "target = \"evm-ethereum-osaka\"";
     let mut source = functions.replacen(
-        "target = \"evm-ethereum-osaka\"\n",
-        &format!("target = \"evm-ethereum-osaka\"\nevm_fixed_memory_limit = {limit}\n"),
+        target,
+        &format!("{target}\nevm_fixed_memory_limit = {limit}"),
         1,
     );
     source.push_str("\nfunc public %entry() {\nblock0:\nv0.i256 = evm_calldata_load 0.i256;\n");
@@ -2057,6 +2170,177 @@ object @Contract {{
                         "i{bits}, optimized={optimized}, cond={cond}, a={a:#x}, b={b:#x}"
                     );
                 }
+            }
+        }
+    }
+}
+
+/// `v1 ^ ((v0 ^ v1) & mask)` is the address of `a` or of `b`, and only a load
+/// through `int_to_ptr` reads it; every bit of it is read.
+#[test]
+fn masked_address_words_choose_their_allocation() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+
+func public %entry() {
+    block0:
+        v0.i256 = evm_calldata_load 0.i256;
+        v1.i256 = evm_calldata_load 32.i256;
+        v2.i256 = evm_calldata_load 64.i256;
+        v3.*i256 = alloca i256;
+        v4.*i256 = alloca i256;
+        mstore v3 v1 i256;
+        mstore v4 v2 i256;
+        v5.i256 = ptr_to_int v3 i256;
+        v6.i256 = ptr_to_int v4 i256;
+        v7.i256 = xor v5 v6;
+        v8.i256 = and v7 v0;
+        v9.i256 = xor v6 v8;
+        v10.*i256 = int_to_ptr v9 *i256;
+        v11.i256 = mload v10 i256;
+        mstore 0.i256 v11 i256;
+        evm_return 0.i256 32.i256;
+}
+
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}
+"#;
+    let (a, b) = (IrU256::from(0x1111u64), IrU256::from(0x2222u64));
+    for (optimize_ir, profile) in [
+        (false, LateCleanupProfile::Off),
+        (true, LateCleanupProfile::Off),
+        (false, LateCleanupProfile::Speed),
+        (true, LateCleanupProfile::Speed),
+    ] {
+        let mut parsed = parse_sona(source);
+        if optimize_ir {
+            Pipeline::speed().run(&mut parsed.module);
+        }
+        let backend =
+            EvmBackend::new(Evm::new(parsed.module.ctx.triple)).with_profile(late_cleanup_profile(profile));
+        let artifact = compile_object(
+            &parsed.module,
+            &backend,
+            "Contract",
+            &CompileOptions::default(),
+        )
+        .expect("masked addresses should compile");
+        let runtime = artifact
+            .sections
+            .iter()
+            .find(|(name, _)| name.0 == "runtime")
+            .expect("missing runtime section");
+        let mut harness = EvmHarness::from_runtime(&runtime.1.bytes);
+        for (mask, chosen) in [(IrU256::zero(), b), (IrU256::MAX, a)] {
+            let input = [mask, a, b].map(|word| word.to_big_endian()).concat();
+            let result = harness.call(&input);
+            let ExecutionResult::Success {
+                output: Output::Call(actual),
+                ..
+            } = result
+            else {
+                panic!("optimize_ir={optimize_ir}, {profile:?}: {result:?}");
+            };
+            assert_eq!(
+                actual.as_ref(),
+                chosen.to_big_endian(),
+                "optimize_ir={optimize_ir}, {profile:?}, mask={mask:#x}"
+            );
+        }
+    }
+}
+
+/// A `select` of two allocations' addresses, as pointers or as words, reads the one it
+/// chooses. Both stay live through the selected pointer, so the allocation made after
+/// the `select` takes neither's memory.
+#[test]
+fn pointer_selects_choose_their_allocation() {
+    let allocas = "v10.*i256 = alloca i256;
+        v11.*i256 = alloca i256;";
+    let mallocs = "v10.*i256 = evm_malloc 32.i256;
+        v11.*i256 = evm_malloc 32.i256;";
+    let pointers = "v12.*i256 = select v3 v10 v11;";
+    let words = "v13.i256 = ptr_to_int v10 i256;
+        v14.i256 = ptr_to_int v11 i256;
+        v15.i256 = select v3 v13 v14;
+        v12.*i256 = int_to_ptr v15 *i256;";
+    let (a, b) = (IrU256::from(0x1111u64), IrU256::from(0x2222u64));
+    for (allocations, choose) in [(allocas, pointers), (mallocs, pointers), (allocas, words)] {
+        let source = format!(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %entry() {{
+    block0:
+        v0.i256 = evm_calldata_load 0.i256;
+        v1.i256 = evm_calldata_load 32.i256;
+        v2.i256 = evm_calldata_load 64.i256;
+        v3.i1 = trunc v0 i1;
+        {allocations}
+        mstore v10 v1 i256;
+        mstore v11 v2 i256;
+        {choose}
+        v16.*i256 = alloca i256;
+        mstore v16 13107.i256 i256;
+        v9.i256 = mload v12 i256;
+        v17.i256 = mload v16 i256;
+        v18.i256 = add v9 v17;
+        mstore 0.i256 v18 i256;
+        evm_return 0.i256 32.i256;
+}}
+
+object @Contract {{
+    section runtime {{
+        entry %entry;
+    }}
+}}
+"#
+        );
+        for (optimize_ir, profile) in [
+            (false, LateCleanupProfile::Off),
+            (true, LateCleanupProfile::Off),
+            (false, LateCleanupProfile::Speed),
+            (true, LateCleanupProfile::Speed),
+        ] {
+            let mut parsed = parse_sona(&source);
+            if optimize_ir {
+                Pipeline::speed().run(&mut parsed.module);
+            }
+            let backend = EvmBackend::new(Evm::new(parsed.module.ctx.triple))
+                .with_profile(late_cleanup_profile(profile));
+            let artifact = compile_object(
+                &parsed.module,
+                &backend,
+                "Contract",
+                &CompileOptions::default(),
+            )
+            .expect("pointer selects should compile");
+            let runtime = artifact
+                .sections
+                .iter()
+                .find(|(name, _)| name.0 == "runtime")
+                .expect("missing runtime section");
+            let mut harness = EvmHarness::from_runtime(&runtime.1.bytes);
+            for (cond, chosen) in [(0u64, b), (1, a)] {
+                let input = [IrU256::from(cond), a, b]
+                    .map(|word| word.to_big_endian())
+                    .concat();
+                let result = harness.call(&input);
+                let ExecutionResult::Success {
+                    output: Output::Call(actual),
+                    ..
+                } = result
+                else {
+                    panic!("{choose}, optimize_ir={optimize_ir}, {profile:?}: {result:?}");
+                };
+                assert_eq!(
+                    actual.as_ref(),
+                    (chosen + IrU256::from(0x3333u64)).to_big_endian(),
+                    "{allocations} {choose}, optimize_ir={optimize_ir}, {profile:?}, cond={cond}"
+                );
             }
         }
     }
