@@ -1,6 +1,6 @@
 ---
 source: crates/codegen/tests/evm.rs
-assertion_line: 2810
+assertion_line: 2835
 expression: "String::from_utf8(out).unwrap()"
 input_file: test_files/evm/fe_poseidon_mock_different_inputs_master_baseline.sntn
 ---
@@ -22,7 +22,7 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=1 abs_words_end=0
 
 evm:
-  case ok: calldata_len=0 success reason=Return gas_used=42520 gas_refunded=0 logs=0 output=call len=32 tx_gas=21000 runtime_gas=21520
+  case ok: calldata_len=0 success reason=Return gas_used=42513 gas_refunded=0 logs=0 output=call len=32 tx_gas=21000 runtime_gas=21513
 
 
 --------------- DEBUG ---------------
