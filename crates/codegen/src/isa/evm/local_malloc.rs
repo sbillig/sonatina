@@ -22,7 +22,7 @@ use super::{
 /// stack frames stay small.
 const MAX_RECURSIVE_LOCAL_MALLOC_BYTES: u32 = 256;
 /// The largest malloc moved into a non-recursive static arena frame.
-const MAX_STATIC_LOCAL_MALLOC_BYTES: u32 = 1024;
+const MAX_STATIC_LOCAL_MALLOC_BYTES: u32 = 2048;
 /// Total promoted byte budget per non-recursive function so cold-path buffers
 /// cannot expand the static arena unboundedly.
 const MAX_STATIC_LOCAL_MALLOC_FUNC_BYTES: u32 = 2048;
@@ -146,8 +146,7 @@ fn collect_promotable_mallocs(
     let escape_kinds =
         compute_malloc_escape_kinds_for_function(function, module_ctx, isa, ptr_escape, &prov);
 
-    let mut promoted_bytes = 0u32;
-    candidates
+    let mut eligible: Vec<(InstId, u32, bool)> = candidates
         .into_iter()
         .filter_map(|(inst, block, size, size_value)| {
             if sccs
@@ -183,6 +182,17 @@ fn collect_promotable_mallocs(
                 .inst_result(inst)
                 .expect("evm_malloc has a result");
             let is_dead = function.dfg.users(result).next().is_none();
+            Some((inst, size, is_dead))
+        })
+        .collect();
+    // Promote dead (zero-cost) and smaller buffers first so a single large cold
+    // buffer cannot consume the entire per-function budget ahead of small hot ones.
+    eligible.sort_by_key(|&(_, size, is_dead)| (!is_dead, size));
+
+    let mut promoted_bytes = 0u32;
+    eligible
+        .into_iter()
+        .filter_map(|(inst, size, is_dead)| {
             if !is_dead {
                 let next_total = promoted_bytes.checked_add(size)?;
                 if next_total > max_func_bytes {

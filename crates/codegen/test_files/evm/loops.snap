@@ -6,9 +6,9 @@ input_file: test_files/evm/loops.sntn
 evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false opt=2
 
 object: Contract
-  section init: 551 bytes
-  section runtime: 531 bytes
-  total: 1082 bytes
+  section init: 540 bytes
+  section runtime: 520 bytes
+  total: 1060 bytes
 
 functions:
   mem: global_dyn_base=0x100 arena_base=0xa0 scratch_peak_words=0 stable_chain_peak_words=3
@@ -20,13 +20,13 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=3 abs_words_end=0
 
 evm:
-  deploy: success reason=Return gas_used=168192 gas_refunded=0 logs=0 output=create len=531 addr=0xbd770416a3345f91e4b34576cb804a576fa48eb1
-  case counter: calldata_len=36 success reason=Return gas_used=24436 gas_refunded=0 logs=0 output=call len=32 tx_gas=21204 runtime_gas=3232
-  case sum: calldata_len=36 success reason=Return gas_used=30251 gas_refunded=0 logs=0 output=call len=32 tx_gas=21204 runtime_gas=9047
-  case xor_loop: calldata_len=68 success reason=Return gas_used=26603 gas_refunded=0 logs=0 output=call len=32 tx_gas=21344 runtime_gas=5259
-  case counter_unchecked: calldata_len=36 success reason=Return gas_used=24414 gas_refunded=0 logs=0 output=call len=32 tx_gas=21204 runtime_gas=3210
-  case sum_unchecked: calldata_len=36 success reason=Return gas_used=26020 gas_refunded=0 logs=0 output=call len=32 tx_gas=21204 runtime_gas=4816
-  case xor_loop_unchecked: calldata_len=68 success reason=Return gas_used=26625 gas_refunded=0 logs=0 output=call len=32 tx_gas=21344 runtime_gas=5281
+  deploy: success reason=Return gas_used=165814 gas_refunded=0 logs=0 output=create len=520 addr=0xbd770416a3345f91e4b34576cb804a576fa48eb1
+  case counter: calldata_len=36 success reason=Return gas_used=24427 gas_refunded=0 logs=0 output=call len=32 tx_gas=21204 runtime_gas=3223
+  case sum: calldata_len=36 success reason=Return gas_used=30242 gas_refunded=0 logs=0 output=call len=32 tx_gas=21204 runtime_gas=9038
+  case xor_loop: calldata_len=68 success reason=Return gas_used=26588 gas_refunded=0 logs=0 output=call len=32 tx_gas=21344 runtime_gas=5244
+  case counter_unchecked: calldata_len=36 success reason=Return gas_used=24405 gas_refunded=0 logs=0 output=call len=32 tx_gas=21204 runtime_gas=3201
+  case sum_unchecked: calldata_len=36 success reason=Return gas_used=26011 gas_refunded=0 logs=0 output=call len=32 tx_gas=21204 runtime_gas=4807
+  case xor_loop_unchecked: calldata_len=68 success reason=Return gas_used=26610 gas_refunded=0 logs=0 output=call len=32 tx_gas=21344 runtime_gas=5266
 
 
 --------------- DEBUG ---------------
@@ -51,10 +51,9 @@ __Bench_init:
 // func private %__Bench_runtime()
 __Bench_runtime:
   block0:
-    CALLDATASIZE  // v72.i256 = evm_calldata_size;
     PUSH1 0x4 (4)  // v16.i256 = lt v72 v15;
-    SWAP1
-    LT
+    CALLDATASIZE  // v72.i256 = evm_calldata_size;
+    LT  // v16.i256 = lt v72 v15;
     PUSH1 block22  // br v16 block1 block2;
     JUMPI
   block2:
@@ -98,9 +97,8 @@ __Bench_runtime:
     PUSH1 block22  // br v73 block5 block6;
     JUMPI
   block6:
-    PUSH1 0xa0 (160)  // v75.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v19;
-    PUSH1 `pc + (4)`
-    SWAP1
+    PUSH1 `pc + (4)`  // v75.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v19;
+    PUSH1 0xa0 (160)
     PUSH1 FuncRef(7)
     JUMP
     JUMPDEST
@@ -141,9 +139,8 @@ __Bench_runtime:
     PUSH1 block22  // br v57 block37 block38;
     JUMPI
   block38:
-    PUSH1 0xa0 (160)  // v59.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v19;
-    PUSH1 `pc + (4)`
-    SWAP1
+    PUSH1 `pc + (4)`  // v59.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v19;
+    PUSH1 0xa0 (160)
     PUSH1 FuncRef(7)
     JUMP
     JUMPDEST
@@ -184,9 +181,8 @@ __Bench_runtime:
     PUSH1 block22  // br v63 block46 block47;
     JUMPI
   block47:
-    PUSH1 0xa0 (160)  // v65.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v19;
-    PUSH1 `pc + (4)`
-    SWAP1
+    PUSH1 `pc + (4)`  // v65.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v19;
+    PUSH1 0xa0 (160)
     PUSH1 FuncRef(7)
     JUMP
     JUMPDEST
@@ -259,9 +255,8 @@ __Bench_runtime:
     PUSH1 block22  // br v28 block14 block15;
     JUMPI
   block15:
-    PUSH1 0xa0 (160)  // v31.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v19;
-    PUSH1 `pc + (4)`
-    SWAP1
+    PUSH1 `pc + (4)`  // v31.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v19;
+    PUSH1 0xa0 (160)
     PUSH1 FuncRef(7)
     JUMP
     JUMPDEST
@@ -329,15 +324,13 @@ __Bench_runtime:
     PUSH1 block22  // br v39 block28 block29;
     JUMPI
   block29:
-    PUSH1 0xa0 (160)  // v41.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v19;
-    PUSH1 `pc + (4)`
-    SWAP1
+    PUSH1 `pc + (4)`  // v41.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v19;
+    PUSH1 0xa0 (160)
     PUSH1 FuncRef(7)
     JUMP
     JUMPDEST
-    PUSH1 0xa0 (160)  // v78.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v19;
-    PUSH1 `pc + (4)`
-    SWAP1
+    PUSH1 `pc + (4)`  // v78.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v19;
+    PUSH1 0xa0 (160)
     PUSH1 FuncRef(7)
     JUMP
     JUMPDEST
@@ -391,15 +384,13 @@ __Bench_runtime:
     PUSH1 block22  // br v89 block55 block56;
     JUMPI
   block56:
-    PUSH1 0xa0 (160)  // v90.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v19;
-    PUSH1 `pc + (4)`
-    SWAP1
+    PUSH1 `pc + (4)`  // v90.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v19;
+    PUSH1 0xa0 (160)
     PUSH1 FuncRef(7)
     JUMP
     JUMPDEST
-    PUSH1 0xa0 (160)  // v97.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v19;
-    PUSH1 `pc + (4)`
-    SWAP1
+    PUSH1 `pc + (4)`  // v97.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v19;
+    PUSH1 0xa0 (160)
     PUSH1 FuncRef(7)
     JUMP
     JUMPDEST
@@ -454,12 +445,11 @@ u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_So
     DUP1  // v3.i256 = evm_mload v0;
     MLOAD
     CALLDATASIZE  // v4.i256 = evm_calldata_size;
-    DUP2  // v5.i256 = sub v4 v3;
-    DUP2
+    DUP2  // v6.i256 = lt v4 v3;
+    DUP3  // v5.i256 = sub v4 v3;
+    DUP3
     SUB
-    DUP3  // v6.i256 = lt v4 v3;
-    SWAP1
-    SWAP2
+    SWAP2  // v6.i256 = lt v4 v3;
     LT
     PUSH1 __evm_shared_tail_0  // br v6 block1 block2;
     JUMPI

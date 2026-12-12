@@ -537,8 +537,8 @@ impl<'a> PrivateMallocUseAnalysis<'a> {
             return Some(0);
         }
 
-        let offset = u32::try_from(self.derived_const_offset(addr)?).ok()?;
-        let end = offset.checked_add(len)?;
+        let (_, max_offset) = self.derived_offset_range(addr)?;
+        let end = max_offset.checked_add(len)?;
         (end <= alloc_size.bytes(self.function)?).then_some(end)
     }
 
@@ -562,6 +562,260 @@ impl<'a> PrivateMallocUseAnalysis<'a> {
         // allocation's extent and the access starts at its base. Cyclic or
         // mixed-origin pointer phis cannot establish this exact base.
         (alloc_size.matches_value(len) && self.derived_const_offset(addr) == Some(0)).then_some(0)
+    }
+
+    fn derived_offset_range(&self, value: ValueId) -> Option<(u32, u32)> {
+        if let Some(offset) = self.derived_const_offset(value) {
+            let offset = u32::try_from(offset).ok()?;
+            return Some((offset, offset));
+        }
+        self.derived_offset_range_impl(value, &mut FxHashSet::default())
+    }
+
+    fn derived_offset_range_impl(
+        &self,
+        value: ValueId,
+        visiting: &mut FxHashSet<ValueId>,
+    ) -> Option<(u32, u32)> {
+        if !self.derived_values.contains(&value) || !visiting.insert(value) {
+            return None;
+        }
+
+        let range = if matches!(self.origin, PrivateOrigin::Arg(arg) if arg == value) {
+            (0, 0)
+        } else {
+            match self.function.dfg.get_value(value)? {
+                Value::Inst {
+                    inst, result_idx, ..
+                } if self.is_origin_inst(*inst) && *result_idx == 0 => (0, 0),
+                Value::Inst {
+                    inst, result_idx, ..
+                } => match self.resolve(*inst) {
+                    EvmInstKind::Bitcast(cast) => {
+                        self.derived_offset_range_impl(*cast.from(), visiting)?
+                    }
+                    EvmInstKind::IntToPtr(cast) => {
+                        self.derived_offset_range_impl(*cast.from(), visiting)?
+                    }
+                    EvmInstKind::PtrToInt(cast) => {
+                        self.derived_offset_range_impl(*cast.from(), visiting)?
+                    }
+                    EvmInstKind::Add(add) => {
+                        self.add_offset_range(*add.lhs(), *add.rhs(), visiting)?
+                    }
+                    EvmInstKind::Uaddo(add) if *result_idx == 0 => {
+                        self.add_offset_range(*add.lhs(), *add.rhs(), visiting)?
+                    }
+                    EvmInstKind::Saddo(add) if *result_idx == 0 => {
+                        self.add_offset_range(*add.lhs(), *add.rhs(), visiting)?
+                    }
+                    EvmInstKind::Sub(sub) => {
+                        self.sub_offset_range(*sub.lhs(), *sub.rhs(), visiting)?
+                    }
+                    EvmInstKind::Usubo(sub) if *result_idx == 0 => {
+                        self.sub_offset_range(*sub.lhs(), *sub.rhs(), visiting)?
+                    }
+                    EvmInstKind::Ssubo(sub) if *result_idx == 0 => {
+                        self.sub_offset_range(*sub.lhs(), *sub.rhs(), visiting)?
+                    }
+                    EvmInstKind::Phi(phi) => {
+                        let mut args = phi.args().iter();
+                        let (first, _) = args.next()?;
+                        let (mut lo, mut hi) = self.derived_offset_range_impl(*first, visiting)?;
+                        for (arg, _) in args {
+                            let (a_lo, a_hi) = self.derived_offset_range_impl(*arg, visiting)?;
+                            lo = lo.min(a_lo);
+                            hi = hi.max(a_hi);
+                        }
+                        (lo, hi)
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        };
+        visiting.remove(&value);
+        Some(range)
+    }
+
+    fn add_offset_range(
+        &self,
+        lhs: ValueId,
+        rhs: ValueId,
+        visiting: &mut FxHashSet<ValueId>,
+    ) -> Option<(u32, u32)> {
+        let (base, delta) =
+            if self.derived_values.contains(&lhs) && !self.derived_values.contains(&rhs) {
+                (
+                    self.derived_offset_range_impl(lhs, visiting)?,
+                    self.value_u32_range(rhs)?,
+                )
+            } else if !self.derived_values.contains(&lhs) && self.derived_values.contains(&rhs) {
+                (
+                    self.derived_offset_range_impl(rhs, visiting)?,
+                    self.value_u32_range(lhs)?,
+                )
+            } else {
+                return None;
+            };
+        Some((base.0.checked_add(delta.0)?, base.1.checked_add(delta.1)?))
+    }
+
+    fn sub_offset_range(
+        &self,
+        lhs: ValueId,
+        rhs: ValueId,
+        visiting: &mut FxHashSet<ValueId>,
+    ) -> Option<(u32, u32)> {
+        if !self.derived_values.contains(&lhs) || self.derived_values.contains(&rhs) {
+            return None;
+        }
+        let base = self.derived_offset_range_impl(lhs, visiting)?;
+        let delta = self.value_u32_range(rhs)?;
+        if delta.1 > base.0 {
+            return None;
+        }
+        Some((base.0 - delta.1, base.1 - delta.0))
+    }
+
+    fn value_u32_range(&self, value: ValueId) -> Option<(u32, u32)> {
+        if let Some(c) = value_imm_u32(self.function, value) {
+            return Some((c, c));
+        }
+        if self.derived_values.contains(&value) {
+            return None;
+        }
+        let is_i256 = self.function.dfg.value_ty(value) == Type::I256;
+        let range = match self.function.dfg.get_value(value)? {
+            Value::Inst {
+                inst, result_idx, ..
+            } => match self.resolve(*inst) {
+                EvmInstKind::Zext(cast) => {
+                    if let Some(inner) = self.value_u32_range(*cast.from()) {
+                        inner
+                    } else {
+                        match self.function.dfg.value_ty(*cast.from()) {
+                            Type::I1 => (0, 1),
+                            Type::I8 => (0, u32::from(u8::MAX)),
+                            Type::I16 => (0, u32::from(u16::MAX)),
+                            _ => return None,
+                        }
+                    }
+                }
+                EvmInstKind::And(and) => {
+                    let lhs_imm = value_imm_u32(self.function, *and.lhs());
+                    let rhs_imm = value_imm_u32(self.function, *and.rhs());
+                    match (lhs_imm, rhs_imm) {
+                        (Some(mask), _) => {
+                            let hi = self
+                                .value_u32_range(*and.rhs())
+                                .map_or(mask, |(_, r_hi)| mask.min(r_hi));
+                            (0, hi)
+                        }
+                        (_, Some(mask)) => {
+                            let hi = self
+                                .value_u32_range(*and.lhs())
+                                .map_or(mask, |(_, l_hi)| mask.min(l_hi));
+                            (0, hi)
+                        }
+                        _ => return None,
+                    }
+                }
+                EvmInstKind::EvmByte(byte) => {
+                    if let Some(table) = self.function.dfg.value_imm(*byte.value()) {
+                        let bytes = table.as_i256().to_u256().to_big_endian();
+                        if let Some((pos_lo, pos_hi)) = self.value_u32_range(*byte.pos()) {
+                            if pos_lo >= 32 {
+                                (0, 0)
+                            } else {
+                                let hi_idx = pos_hi.min(31) as usize;
+                                let mut lo = u32::from(u8::MAX);
+                                let mut hi = 0u32;
+                                for &b in &bytes[pos_lo as usize..=hi_idx] {
+                                    lo = lo.min(u32::from(b));
+                                    hi = hi.max(u32::from(b));
+                                }
+                                if pos_hi >= 32 {
+                                    lo = 0;
+                                }
+                                (lo, hi)
+                            }
+                        } else {
+                            let max_byte = bytes.into_iter().max().unwrap_or(0);
+                            (0, u32::from(max_byte))
+                        }
+                    } else {
+                        (0, u32::from(u8::MAX))
+                    }
+                }
+                EvmInstKind::Shl(shl) if is_i256 => {
+                    let shift = value_imm_u32(self.function, *shl.bits())?;
+                    if shift >= 32 {
+                        return None;
+                    }
+                    let (lo, hi) = self.value_u32_range(*shl.value())?;
+                    if hi > (u32::MAX >> shift) {
+                        return None;
+                    }
+                    (lo << shift, hi << shift)
+                }
+                EvmInstKind::Shr(shr) => {
+                    let shift = value_imm_u32(self.function, *shr.bits())?;
+                    if shift >= 256 {
+                        (0, 0)
+                    } else if shift >= 224 && is_i256 {
+                        if self.value_u32_range(*shr.value()).is_some() {
+                            (0, 0)
+                        } else {
+                            (0, u32::MAX >> (shift - 224))
+                        }
+                    } else {
+                        let (lo, hi) = self.value_u32_range(*shr.value())?;
+                        if shift >= 32 {
+                            (0, 0)
+                        } else {
+                            (lo >> shift, hi >> shift)
+                        }
+                    }
+                }
+                EvmInstKind::Mul(mul) if is_i256 => {
+                    let (a_lo, a_hi) = self.value_u32_range(*mul.lhs())?;
+                    let (b_lo, b_hi) = self.value_u32_range(*mul.rhs())?;
+                    (a_lo.checked_mul(b_lo)?, a_hi.checked_mul(b_hi)?)
+                }
+                EvmInstKind::Add(add) if is_i256 => self.add_u32_range(*add.lhs(), *add.rhs())?,
+                EvmInstKind::Uaddo(add) if *result_idx == 0 && is_i256 => {
+                    self.add_u32_range(*add.lhs(), *add.rhs())?
+                }
+                EvmInstKind::Sub(sub) => self.sub_u32_range(*sub.lhs(), *sub.rhs())?,
+                EvmInstKind::Usubo(sub) if *result_idx == 0 => {
+                    self.sub_u32_range(*sub.lhs(), *sub.rhs())?
+                }
+                EvmInstKind::Or(or) => {
+                    let (a_lo, a_hi) = self.value_u32_range(*or.lhs())?;
+                    let (b_lo, b_hi) = self.value_u32_range(*or.rhs())?;
+                    (a_lo.max(b_lo), a_hi.checked_add(b_hi)?)
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(range)
+    }
+
+    fn add_u32_range(&self, lhs: ValueId, rhs: ValueId) -> Option<(u32, u32)> {
+        let (a_lo, a_hi) = self.value_u32_range(lhs)?;
+        let (b_lo, b_hi) = self.value_u32_range(rhs)?;
+        Some((a_lo.checked_add(b_lo)?, a_hi.checked_add(b_hi)?))
+    }
+
+    fn sub_u32_range(&self, lhs: ValueId, rhs: ValueId) -> Option<(u32, u32)> {
+        let (a_lo, a_hi) = self.value_u32_range(lhs)?;
+        let (b_lo, b_hi) = self.value_u32_range(rhs)?;
+        if b_hi > a_lo {
+            return None;
+        }
+        Some((a_lo - b_hi, a_hi - b_lo))
     }
 
     fn derived_const_offset(&self, value: ValueId) -> Option<i64> {

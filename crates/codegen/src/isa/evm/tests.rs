@@ -2633,8 +2633,15 @@ block0:
         },
     )]);
     let schedule = crate::module_analysis::CallGraphSchedule::compute(&parsed.module, &funcs);
-    let allocation_addrs =
-        fixed_slots::allocation_addresses(&parsed.module, &funcs, names["main"], &[], &analyses);
+    let allocation_addrs = fixed_slots::allocation_addresses(
+        &parsed.module,
+        &funcs,
+        names["main"],
+        &[],
+        &analyses,
+        &backend.isa,
+        &ptr_escape,
+    );
     let fixed_reservations = prepare::scan_fixed_reservations(
         &parsed.module,
         &funcs,
@@ -2716,8 +2723,15 @@ fn compute_test_memory_placement(
         });
     }
     let schedule = CallGraphSchedule::compute(module, &funcs);
-    let allocation_addrs =
-        fixed_slots::allocation_addresses(module, &funcs, entry, includes, &analyses);
+    let allocation_addrs = fixed_slots::allocation_addresses(
+        module,
+        &funcs,
+        entry,
+        includes,
+        &analyses,
+        &backend.isa,
+        &ptr_escape,
+    );
     let fixed_reservations = prepare::scan_fixed_reservations(
         module,
         &funcs,
@@ -5487,8 +5501,15 @@ block2:
             });
         }
         let read = named("read");
-        let addrs =
-            fixed_slots::allocation_addresses(module, &funcs, named("entry"), &[], &analyses);
+        let addrs = fixed_slots::allocation_addresses(
+            module,
+            &funcs,
+            named("entry"),
+            &[],
+            &analyses,
+            &backend.isa,
+            &ptr_escape,
+        );
         let addr = parsed.debug.value(read, "v1").expect("v1");
         assert_eq!(addrs[&read].contains(addr), names, "{arg}");
     }
@@ -5680,7 +5701,15 @@ block0:
     }
     let entry = find_func(module, "entry");
     let read_word = find_func(module, "read_word");
-    let addrs = fixed_slots::allocation_addresses(module, &funcs, entry, &[], &analyses);
+    let addrs = fixed_slots::allocation_addresses(
+        module,
+        &funcs,
+        entry,
+        &[],
+        &analyses,
+        &backend.isa,
+        &ptr_escape,
+    );
     let arg = parsed.debug.value(read_word, "v0").expect("v0");
     assert!(
         !addrs[&read_word].contains(arg),
@@ -5818,5 +5847,242 @@ block0:
     assert!(
         !self_rec_ir.contains("add v0"),
         "self-recursive %self_rec passing its own param through should fold `add base 40`:\n{self_rec_ir}"
+    );
+}
+
+#[test]
+fn private_callee_non_pointer_int_arg_preserves_allocation_addrs_and_rejects_phi_mix() {
+    let parsed = parse_module(
+        r#"
+target = "evm-ethereum-osaka"
+
+func private %safe_offset(v0.i256, v1.i256) -> i256 {
+block0:
+    v2.i256 = and v0 1.i256;
+    v3.i256 = mul v2 18.i256;
+    v4.i256 = add 40.i256 v3;
+    v5.i256 = add v1 v4;
+    evm_mstore v5 7.i256;
+    v6.i256 = evm_keccak256 v1 76.i256;
+    return v6;
+}
+
+func private %unsafe_phi(v0.i256, v1.i256, v2.i1) -> i256 {
+block0:
+    br v2 block1 block2;
+
+block1:
+    jump block3;
+
+block2:
+    jump block3;
+
+block3:
+    v3.i256 = phi (v0 block1) (v1 block2);
+    v4.i256 = evm_mload v3;
+    return v4;
+}
+
+func public %entry() -> i256 {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i1 = is_zero v0;
+    v2.*[i8; 128] = alloca [i8; 128];
+    v3.i256 = ptr_to_int v2 i256;
+    v4.i256 = call %safe_offset v0 v3;
+    v5.i256 = call %unsafe_phi v0 v3 v1;
+    v6.i256 = add v4 v5;
+    return v6;
+}
+"#,
+    )
+    .expect("module parses");
+
+    let backend = osaka_backend();
+    let module = &parsed.module;
+    let funcs = module.funcs();
+    let ptr_escape = compute_ptr_escape_summaries(module, &funcs, &backend.isa);
+    let mut analyses = FxHashMap::default();
+    for &func in &funcs {
+        module.func_store.modify(func, |function| {
+            analyses.insert(
+                func,
+                compute_test_pre_analysis(function, &module.ctx, &backend, &ptr_escape),
+            );
+        });
+    }
+    let entry = find_func(module, "entry");
+    let safe_offset = find_func(module, "safe_offset");
+    let unsafe_phi = find_func(module, "unsafe_phi");
+    let addrs = fixed_slots::allocation_addresses(
+        module,
+        &funcs,
+        entry,
+        &[],
+        &analyses,
+        &backend.isa,
+        &ptr_escape,
+    );
+
+    let safe_addr = parsed.debug.value(safe_offset, "v5").expect("v5");
+    assert!(
+        addrs[&safe_offset].contains(safe_addr),
+        "`add alloc_arg (offset(non_ptr_int_arg))` must retain allocation provenance"
+    );
+
+    let unsafe_addr = parsed.debug.value(unsafe_phi, "v3").expect("v3");
+    assert!(
+        !addrs[&unsafe_phi].contains(unsafe_addr),
+        "`phi(non_ptr_int_arg, alloc_arg)` must NOT count as an allocation address"
+    );
+}
+
+#[test]
+fn private_malloc_bounded_dynamic_offset_promotes_in_bounds_and_rejects_oob() {
+    let in_bounds = parse_module(
+        r#"
+target = "evm-ethereum-osaka"
+
+func public %entry() -> i256 {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.*i8 = evm_malloc 112.i256;
+    v2.i256 = ptr_to_int v1 i256;
+    v3.i256 = and v0 1.i256;
+    v4.i256 = mul v3 18.i256;
+    v5.i256 = add 40.i256 v4;
+    v6.i256 = add v2 v5;
+    evm_mstore v6 42.i256;
+    v7.i256 = sub 98.i256 v5;
+    v8.i256 = add v2 v7;
+    evm_calldata_copy v8 32.i256 18.i256;
+    v9.i256 = evm_keccak256 v2 76.i256;
+    return v9;
+}
+"#,
+    )
+    .expect("in_bounds parses");
+
+    let backend = osaka_backend();
+    let entry = find_func(&in_bounds.module, "entry");
+    let prepared = backend
+        .prepare_section(work_module_with_entry(&in_bounds.module, &[entry], entry))
+        .expect("in-bounds prepare succeeds");
+    assert_eq!(
+        prepared.section_plan().arena_base,
+        0,
+        "bounded dynamic-offset malloc should promote to static alloca at 0x00"
+    );
+    let dumped = prepared
+        .module()
+        .func_store
+        .view(entry, |f| FuncWriter::new(entry, f).dump_string());
+    assert!(
+        !dumped.contains("evm_malloc"),
+        "expected in-bounds dynamic-offset malloc to promote:\n{dumped}"
+    );
+
+    // Same pattern with a 72-byte allocation (`max_offset 58 + 32 = 90 > 72`) must NOT promote.
+    let oob = parse_module(
+        r#"
+target = "evm-ethereum-osaka"
+
+func public %entry() -> i256 {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.*i8 = evm_malloc 72.i256;
+    v2.i256 = ptr_to_int v1 i256;
+    v3.i256 = and v0 1.i256;
+    v4.i256 = mul v3 18.i256;
+    v5.i256 = add 40.i256 v4;
+    v6.i256 = add v2 v5;
+    evm_mstore v6 42.i256;
+    v7.i256 = evm_keccak256 v2 72.i256;
+    return v7;
+}
+"#,
+    )
+    .expect("oob parses");
+    let oob_funcs = oob.module.funcs();
+    let oob_escape = compute_ptr_escape_summaries(&oob.module, &oob_funcs, &backend.isa);
+    assert!(
+        !super::promote_local_mallocs(&oob.module, &oob_funcs, &backend, &oob_escape),
+        "out-of-bounds dynamic offset (58 + 32 > 72) must not promote to local alloca"
+    );
+}
+
+#[test]
+fn promote_local_mallocs_prefers_small_before_budget_filling_large() {
+    let parsed = parse_module(
+        r#"
+target = "evm-ethereum-osaka"
+
+func public %entry() -> i256 {
+block0:
+    v0.*i8 = evm_malloc 2048.i256;
+    v1.i256 = ptr_to_int v0 i256;
+    evm_mstore v1 11.i256;
+    v2.*i8 = evm_malloc 64.i256;
+    v3.i256 = ptr_to_int v2 i256;
+    evm_mstore v3 22.i256;
+    v4.i256 = evm_mload v1;
+    v5.i256 = evm_mload v3;
+    v6.i256 = add v4 v5;
+    return v6;
+}
+"#,
+    )
+    .expect("parses");
+
+    let backend = osaka_backend();
+    let entry = find_func(&parsed.module, "entry");
+    let funcs = parsed.module.funcs();
+    let ptr_escape = compute_ptr_escape_summaries(&parsed.module, &funcs, &backend.isa);
+    assert!(super::promote_local_mallocs(
+        &parsed.module,
+        &funcs,
+        &backend,
+        &ptr_escape,
+    ));
+    let dumped = parsed
+        .module
+        .func_store
+        .view(entry, |f| FuncWriter::new(entry, f).dump_string());
+    assert!(
+        dumped.contains("alloca [i256; 2]") && dumped.contains("evm_malloc 2048.i256"),
+        "expected smaller 64-byte buffer to promote ahead of budget-filling 2048-byte buffer:\n{dumped}"
+    );
+}
+
+#[test]
+fn private_malloc_u32_range_rejects_narrow_wrapping_add() {
+    let parsed = parse_module(
+        r#"
+target = "evm-ethereum-osaka"
+
+func public %entry(v0.i8) -> i256 {
+block0:
+    v1.*i8 = evm_malloc 64.i256;
+    v2.i256 = ptr_to_int v1 i256;
+    v3.i8 = and v0 1.i8;
+    v4.i8 = add v3 252.i8;
+    v5.i8 = add v4 126.i8;
+    v6.i256 = zext v5 i256;
+    v7.i256 = sub v6 378.i256;
+    v8.i256 = add v2 v7;
+    evm_mstore v8 42.i256;
+    v9.i256 = evm_keccak256 v2 64.i256;
+    return v9;
+}
+"#,
+    )
+    .expect("parses");
+
+    let backend = osaka_backend();
+    let funcs = parsed.module.funcs();
+    let ptr_escape = compute_ptr_escape_summaries(&parsed.module, &funcs, &backend.isa);
+    assert!(
+        !super::promote_local_mallocs(&parsed.module, &funcs, &backend, &ptr_escape),
+        "wrapping i8 addition must not be treated as [378, 379] to prove sub underflow-free"
     );
 }
